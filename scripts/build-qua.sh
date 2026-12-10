@@ -91,6 +91,32 @@ fi
   --module IP6_NF_TARGET_MASQUERADE
 jobs=$(nproc)
 make -C "$tree" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" O="$out" olddefconfig
+# Verify essential container kernel features
+for option in \
+  POSIX_MQUEUE \
+  CGROUP_BPF \
+  OVERLAY_FS \
+  VETH \
+  BRIDGE \
+  BRIDGE_NETFILTER \
+  NETFILTER \
+  NF_CONNTRACK \
+  NF_NAT \
+  NF_TABLES \
+  NF_TABLES_IPV4 \
+  NF_TABLES_IPV6 \
+  NFT_CT \
+  NFT_NAT \
+  NFT_MASQ \
+  NFT_FIB_IPV4 \
+  NFT_FIB_IPV6 \
+  NFT_COMPAT
+do
+  if ! grep -Eq "^CONFIG_${option}=(y|m)$" "$out/.config"; then
+    echo "ERROR: CONFIG_${option} is missing" >&2
+    exit 1
+  fi
+done
 make -C "$tree" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" O="$out" -j"$jobs" \
   Image realtek/rtd1295-quastation.dtb modules
 ${CC:-${CROSS_COMPILE:-aarch64-linux-gnu-}gcc} -static -Os \
