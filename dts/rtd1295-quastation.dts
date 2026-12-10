@@ -121,6 +121,10 @@
 };
 
 // Native Realtek eMMC host: register resources follow the original Qua DTS.
+// Default stable boot stays at 25 MHz High Speed; VCCQ is fixed at 1.8 V on
+// the board (handled by rtkemmc-quastation's voltage switch callback without
+// exceeding the 31-sector / 15872-byte eMMC DTB slot). Enable HS200 via
+// rtd1295-quastation-hs200.dtb or rtkemmc_quastation.hs200=1.
 &{/emmc@98012000} {
  compatible = "kddi,quastation-rtkemmc";
  reg = <0x98012000 0xa00>, <0x98000000 0x600>,

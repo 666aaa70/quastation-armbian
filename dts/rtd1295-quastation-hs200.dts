@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: (GPL-2.0-or-later OR BSD-2-Clause)
+/*
+ * KDDI Qua Station (RTD1295) experimental eMMC HS200 device tree.
+ *
+ * Inherits the full baseline rtd1295-quastation.dts and enables 8-bit,
+ * 200 MHz, 1.8 V HS200 (matching the factory Qua Station Android DTB's
+ * speed-step = <2>, pddrive_nf_s0/s2, and fixed 1.8 V VCCQ). HS400 is
+ * intentionally not enabled.
+ *
+ * Intended for USB/RAM rescue boot trials before touching eMMC boot slots.
+ * Pass rtkemmc_quastation.hs200=0 on the kernel command line to force
+ * High Speed fallback without swapping DTBs.
+ */
+#include "rtd1295-quastation.dts"
+
+&{/emmc@98012000} {
+	/*
+	 * Standard mainline HS200 1.8 V capability (equivalent to factory
+	 * speed-step = <2>). Inherits pddrive_nf_s0/s2 from baseline DTS so
+	 * the compiled DTB stays within the 31-sector (15872-byte) boot slot.
+	 */
+	max-frequency = <200000000>;
+	mmc-hs200-1_8v;
+	phase_tuning = <1 1>;
+};

@@ -89,10 +89,21 @@ fi
   --module IP6_NF_RAW \
   --module IP6_NF_NAT \
   --module IP6_NF_TARGET_MASQUERADE
+# Diagnostics and kernel config introspection; keep DRM core modular (matching
+# DRM_PANFROST=m) so Image-legacy-uboot.gz stays within the 6 MiB kernel slot.
+"$tree/scripts/config" --file "$out/.config" \
+  --module DRM \
+  --enable DEBUG_FS \
+  --enable DEBUG_FS_ALLOW_ALL \
+  --enable IKCONFIG \
+  --enable IKCONFIG_PROC
 jobs=$(nproc)
 make -C "$tree" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" O="$out" olddefconfig
-# Verify essential container kernel features
+# Verify essential container and diagnostics kernel features
 for option in \
+  DEBUG_FS \
+  IKCONFIG \
+  IKCONFIG_PROC \
   POSIX_MQUEUE \
   CGROUP_BPF \
   OVERLAY_FS \
@@ -118,16 +129,23 @@ do
   fi
 done
 make -C "$tree" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" O="$out" -j"$jobs" \
-  Image realtek/rtd1295-quastation.dtb modules
+  Image realtek/rtd1295-quastation.dtb realtek/rtd1295-quastation-hs200.dtb modules
 ${CC:-${CROSS_COMPILE:-aarch64-linux-gnu-}gcc} -static -Os \
   -o "$out/usb-only-exec" "$root/image/maintenance/usb-only-exec.c"
 release=$(cat "$out/include/config/kernel.release")
 cp "$out/arch/arm64/boot/Image" "$out/Image"
 cp "$out/arch/arm64/boot/dts/realtek/rtd1295-quastation.dtb" "$out/rtd1295-quastation.dtb"
+cp "$out/arch/arm64/boot/dts/realtek/rtd1295-quastation-hs200.dtb" "$out/rtd1295-quastation-hs200.dtb"
 printf '%s\n' "$release" > "$out/kernelrelease"
 python3 "$root/scripts/make-legacy-uboot-image.py" "$out/Image" "$out/Image-legacy-uboot.gz"
 python3 "$root/image/make-rescue-profile.py" "$out/Image-legacy-uboot.gz" \
   "$out/rtd1295-quastation.dtb" "$out/rescue-profile.json"
+mkdir -p "$out/usb-rescue-hs200"
+cp "$out/Image-legacy-uboot.gz" "$out/usb-rescue-hs200/Image-legacy-uboot.gz"
+cp "$out/rtd1295-quastation-hs200.dtb" "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb"
+cp "$out/kernelrelease" "$out/usb-rescue-hs200/kernelrelease"
+python3 "$root/image/make-rescue-profile.py" "$out/usb-rescue-hs200/Image-legacy-uboot.gz" \
+  "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb" "$out/usb-rescue-hs200/rescue-profile.json"
 for module in gpu gpu/i2c gpu/dma-limit video/ve1 video/ion; do
   mkdir -p "$out/qua-modules/$module"
   make -C "$tree" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" \

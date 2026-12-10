@@ -26,6 +26,9 @@ boot_tools="$image_root/usr/lib/qua-kernel"
 install -d "$image_root/boot" "$boot_tools"
 install -m 0644 "$out/Image-legacy-uboot.gz" "$image_root/boot/Image-legacy-uboot.gz"
 install -m 0644 "$out/rtd1295-quastation.dtb" "$image_root/boot/rtd1295-quastation.dtb"
+if [ -s "$out/rtd1295-quastation-hs200.dtb" ]; then
+	install -m 0644 "$out/rtd1295-quastation-hs200.dtb" "$image_root/boot/rtd1295-quastation-hs200.dtb"
+fi
 maintenance_uimage="$(dirname "$out")/QuaStation-maintenance-initramfs.uImage"
 if [ -s "$maintenance_uimage" ]; then
 	initrd_capacity=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["slots"]["initrd"]["sectors"] * d["sector_bytes"])' "$root/image/boot-slot-layout.json")
