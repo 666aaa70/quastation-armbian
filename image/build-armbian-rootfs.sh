@@ -67,6 +67,7 @@ done
 install -m 755 "$project/media/qua-transcode/transcode-mirakurun-gpu.sh" "$root/opt/qua-video/openmax/"
 printf 'i2c-rtk\nqua-gpu\nqua-ion\n' > "$root/etc/modules-load.d/quastation-ve.conf"
 printf 'qua-rtk-hsotg\n' > "$root/etc/modules-load.d/quastation-usb.conf"
+printf 'ahci-quastation\n' > "$root/etc/modules-load.d/quastation-sata.conf"
 install -d "$root/lib/firmware/rtlwifi" "$root/etc/systemd/network" \
   "$root/etc/ssh/sshd_config.d" "$root/etc/wpa_supplicant" \
   "$root/etc/systemd/system/multi-user.target.wants"

@@ -60,6 +60,7 @@ install -m 755 "$media/transcode-direct-gpubob" "$media/gpu-bob.so" \
     "$media/rpc-probe.so" "$media/ffmpeg-omx" "$root/opt/qua-video/openmax/"
 install -m 755 "$project/media/qua-transcode/transcode-mirakurun-gpu.sh" "$root/opt/qua-video/openmax/"
 printf '%s\n' i2c-rtk qua-gpu qua-ion > "$root/etc/modules-load.d/quastation-ve.conf"
+printf '%s\n' ahci-quastation > "$root/etc/modules-load.d/quastation-sata.conf"
 printf '%s\n' qua > "$root/etc/hostname"
 printf '%s\n' 'LABEL=QUA_ROOT / btrfs subvol=@,compress=zstd:3,noatime,nodiscard 0 1' > "$root/etc/fstab"
 install -d "$root/usr/lib/armbian"
