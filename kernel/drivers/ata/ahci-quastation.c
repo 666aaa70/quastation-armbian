@@ -210,7 +210,7 @@ static int qua_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, -EBUSY, "SATA firmware handoff is not reset/gated\n");
 	q->saved_oob = readl(q->oob + 0x80);
 	q->hpriv->plat_data = q;
-	q->hpriv->flags = AHCI_HFLAG_32BIT_ONLY | AHCI_HFLAG_NO_NCQ |
+	q->hpriv->flags = AHCI_HFLAG_32BIT_ONLY |
 			 AHCI_HFLAG_NO_FBS;
 	q->hpriv->mask_port_map = BIT(0);
 	ret = devm_add_action_or_reset(dev, qua_restore, q);
