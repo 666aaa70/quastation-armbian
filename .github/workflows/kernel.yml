@@ -16,6 +16,7 @@ jobs:
     container: debian:trixie
     timeout-minutes: 120
     env:
+      KDEB_PKGVERSION: "7.3.4-5"
       CCACHE_DIR: ${{ github.workspace }}/build/ccache
       CCACHE_MAXSIZE: "0"
       CCACHE_COMPILERCHECK: content
@@ -57,12 +58,9 @@ jobs:
             -d build/ffmpeg-patch-check/ffmpeg-4.4.5 -p1 \
             < media/qua-transcode/ffmpeg-4.4.5-omx-nv12.patch
 
-      - name: Derive kernel release from tag
-        if: startsWith(github.ref, 'refs/tags/v-')
+      - name: Set kernel local version
         run: |
-          release_number=$(printf '%s\n' "$GITHUB_REF_NAME" | grep -Eo '[0-9]+$')
-          echo "QUA_LOCALVERSION=-huggy-${release_number}" >> "$GITHUB_ENV"
-
+          echo "QUA_LOCALVERSION=-huggy-7" >> "$GITHUB_ENV"
       - name: Build kernel packages
         run: |
           ccache -z
