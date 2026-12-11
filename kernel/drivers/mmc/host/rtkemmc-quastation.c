@@ -97,7 +97,6 @@
 #define  QUA_PLL1_PHRT0		BIT(1)
 #define  QUA_PLL1_TX_PHASE	GENMASK(7, 3)
 #define  QUA_PLL1_RX_PHASE	GENMASK(12, 8)
-#define  QUA_PLL1_PHASE_BITS	GENMASK(12, 0)
 #define QUA_CRT_PLL_EMMC2	0x1f4
 #define QUA_CRT_PLL_EMMC3	0x1f8
 #define  QUA_PLL3_SSC_DIV_N	GENMASK(25, 16)
@@ -277,9 +276,15 @@ struct qua_rtkemmc {
 	struct qua_pad_drive drv_s2;
 	struct qua_pad_drive drv_cur;
 	bool drv_valid;
-	u32 speed_step;
-	bool dt_tx_tuning;
-	bool dt_rx_tuning;
+	int speed_step;		/* -1: absent; 0 sdr50, 1 ddr50, 2 hs200, 3 hs400 */
+	bool dt_tx_tuning;	/* phase_tuning arg0: sweep TX (else inherit) */
+	bool dt_rx_tuning;	/* phase_tuning arg1: sweep RX (else inherit) */
+	/*
+	 * Native PLL / pad-drive / phase management. Only enabled when HS200
+	 * is advertised; otherwise the driver keeps the pre-HS200 behaviour
+	 * (ciu_clk divider only, bootloader PLL/phases/pads untouched).
+	 */
+	bool native_clk;
 
 	/* Phase tuning state */
 	u8 boot_tx_phase;
@@ -577,9 +582,13 @@ static void qua_set_phase(struct qua_rtkemmc *host, int tx, int rx)
 }
 
 /*
- * Program RTD1295 eMMC PLL (SYS_PLL_EMMC3[25:16]) using the validated
- * 4.1.17 / 4.9.119 BSP sequence, including the A01+ ECO toggle of
- * EMMC_DUMMY_SYS[30]. Must be called from process context (uses clk_*).
+ * Program RTD1295 eMMC PLL (SYS_PLL_EMMC3[25:16]). 1:1 port of 4.1.17 BSP
+ * rtkemmc_set_freq(): wait !busy, gate clk_en_emmc_ip, PLL_EMMC4 &= 0x06
+ * (drop SSC_RSTB, keep PLL_RSTB/POW as-is), [<A01: GROUP1_CK_SEL=1],
+ * PLL_EMMC3[31:16] = code, PLL_EMMC4 |= 0x01, [<A01: GROUP1_CK_SEL=0],
+ * [A01+: EMMC_DUMMY_SYS ^= BIT(30)], udelay(400), ungate.
+ * PLL_EMMC1 (phases) and EMMC_CKGEN_CTL are intentionally not touched here.
+ * Must be called from process context (uses clk_*).
  */
 static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 {
@@ -596,19 +605,12 @@ static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 
 	clk_disable_unprepare(host->ciu_clk);
 
-	/* Ensure PLL bias and phase reset are released, keeping upper LDO bits. */
-	val = qua_crt_readl(host, QUA_CRT_PLL_EMMC1);
-	val = (val & ~QUA_PLL1_PHASE_BITS) |
-	      FIELD_PREP(QUA_PLL1_TX_PHASE, host->tx_phase) |
-	      FIELD_PREP(QUA_PLL1_RX_PHASE, host->rx_phase) |
-	      QUA_PLL1_PHRT0 | QUA_PLL1_BIAS_EN;
-	qua_crt_writel(host, val, QUA_CRT_PLL_EMMC1);
-
-	/* Hold SSC in reset while updating ssc_div_n. */
 	val = qua_crt_readl(host, QUA_CRT_PLL_EMMC4) &
 	      (QUA_PLL4_SSC_PLL_POW | QUA_PLL4_SSC_PLL_RSTB);
-	if (!val)
-		val = QUA_PLL4_SSC_PLL_POW | QUA_PLL4_SSC_PLL_RSTB;
+	if (val != (QUA_PLL4_SSC_PLL_POW | QUA_PLL4_SSC_PLL_RSTB))
+		dev_warn(host->dev,
+			 "PLL_EMMC4 POW/PLL_RSTB not both set (%#x); BSP leaves them untouched\n",
+			 val);
 	qua_crt_writel(host, val, QUA_CRT_PLL_EMMC4);
 
 	if (!host->is_a01_plus)
@@ -638,9 +640,6 @@ static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 			ret);
 		return ret;
 	}
-
-	/* Keep wrapper clock source on PLL, div=1, push=VP0, sample=VP1. */
-	qua_writel(host, QUA_CKGEN_NORMAL, QUA_CKGEN_CTL);
 	qua_sb2_sync(host);
 
 	host->pll_code = pll_code;
@@ -1022,8 +1021,10 @@ static void qua_hw_init(struct qua_rtkemmc *host)
 {
 	qua_writel(host, 0, QUA_DDR_REG);
 	qua_writel(host, 0, QUA_DQS_CTRL1);
-	qua_writel(host, QUA_CKGEN_NORMAL, QUA_CKGEN_CTL);
-	qua_writel(host, 0, QUA_PAD_CTL); /* 1.8 V pad mode (tune3318 = 0) */
+	if (host->native_clk) {
+		qua_writel(host, QUA_CKGEN_NORMAL, QUA_CKGEN_CTL);
+		qua_writel(host, 0, QUA_PAD_CTL); /* 1.8 V pad mode (tune3318 = 0) */
+	}
 	qua_writel(host, QUA_BMOD_DE | QUA_BMOD_SWR, QUA_BMOD);
 	qua_wait_bits(host, QUA_BMOD, QUA_BMOD_SWR, 0, 100);
 	qua_writel(host, QUA_CTRL_USE_IDMAC, QUA_CTRL);
@@ -1186,6 +1187,7 @@ static void qua_request(struct mmc_host *mmc, struct mmc_request *mrq)
 static int qua_update_clock(struct qua_rtkemmc *host, unsigned int clock,
 			    unsigned char timing)
 {
+	unsigned long base_hz;
 	unsigned int div_base;
 	u32 div, clkena, readback = ~0U;
 	int attempt, ret;
@@ -1206,7 +1208,19 @@ static int qua_update_clock(struct qua_rtkemmc *host, unsigned int clock,
 	 *   CLKDIV == 0: pass-through (divide by 1) -> full PLL rate (HS200)
 	 *   CLKDIV >= 1: divide by (2 * CLKDIV)
 	 */
-	if (timing == MMC_TIMING_MMC_HS200 && clock >= host->pll_calc_hz) {
+	if (!host->native_clk) {
+		/* Pre-HS200 behaviour: divide whatever ciu_clk reports. */
+		base_hz = clk_get_rate(host->ciu_clk);
+		if (!base_hz) {
+			qua_writel(host, 0, QUA_CLKENA);
+			host->clock = 0;
+			host->mmc->actual_clock = 0;
+			return -EINVAL;
+		}
+		div = DIV_ROUND_UP(base_hz, 2 * clock);
+		div = clamp_t(u32, div, 1, 0xff);
+	} else if (timing == MMC_TIMING_MMC_HS200 && clock >= host->pll_calc_hz) {
+		base_hz = host->pll_calc_hz;
 		div = 0;
 	} else {
 		/*
@@ -1215,6 +1229,7 @@ static int qua_update_clock(struct qua_rtkemmc *host, unsigned int clock,
 		 * so 25 MHz / 50 MHz High Speed hit the expected dividers
 		 * (div=2 -> 25.3 MHz <= 26 MHz, div=1 -> 50.6 MHz <= 52 MHz).
 		 */
+		base_hz = host->pll_calc_hz;
 		div_base = clock <= 400000 ? host->pll_calc_hz : host->pll_nom_hz;
 		div = DIV_ROUND_UP(div_base, 2 * clock);
 		div = clamp_t(u32, div, 1, 0xff);
@@ -1262,8 +1277,8 @@ static int qua_update_clock(struct qua_rtkemmc *host, unsigned int clock,
 			goto retry_reset;
 
 		host->clkdiv = div;
-		host->clock = div ? (host->pll_calc_hz / (2 * div)) :
-				    host->pll_calc_hz;
+		host->clock = div ? (unsigned int)(base_hz / (2 * div)) :
+				    (unsigned int)base_hz;
 		host->mmc->actual_clock = host->clock;
 		return 0;
 
@@ -1306,20 +1321,69 @@ static void qua_log_ios(struct qua_rtkemmc *host, struct mmc_ios *ios)
 		 host->tx_phase, host->rx_phase);
 }
 
+/*
+ * 4.1.17 BSP pad-drive selection: pddrive_nf_sX[0] is an enable flag.
+ * mmc_Tuning_SDR50/HS (s0) falls back to 0x33 x4 and mmc_Tuning_HS200 (s2)
+ * falls back to 0xbb x4 when the flag is 0 or the property is missing.
+ */
+static const struct qua_pad_drive qua_drv_legacy = {
+	.enabled = true, .clk = 0x33, .cmd = 0x33, .data = 0x33, .ds = 0x33,
+};
+static const struct qua_pad_drive qua_drv_s2_default = {
+	.enabled = true, .clk = 0xbb, .cmd = 0xbb, .data = 0xbb, .ds = 0xbb,
+};
+
+static const struct qua_pad_drive *qua_drv_s0(struct qua_rtkemmc *host)
+{
+	return host->drv_s0.enabled ? &host->drv_s0 : &qua_drv_legacy;
+}
+
+static const struct qua_pad_drive *qua_drv_s2(struct qua_rtkemmc *host)
+{
+	return host->drv_s2.enabled ? &host->drv_s2 : &qua_drv_s2_default;
+}
+
+static void qua_set_bus_width(struct qua_rtkemmc *host, unsigned char width)
+{
+	u32 ctype = 0;
+
+	if (width == MMC_BUS_WIDTH_8)
+		ctype = QUA_CTYPE_8BIT;
+	else if (width == MMC_BUS_WIDTH_4)
+		ctype = QUA_CTYPE_4BIT;
+	qua_writel(host, ctype, QUA_CTYPE);
+}
+
 static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 {
 	struct qua_rtkemmc *host = mmc_priv(mmc);
-	static const struct qua_pad_drive drv_legacy = {
-		.enabled = true, .clk = 0x33, .cmd = 0x33,
-		.data = 0x33, .ds = 0x33,
-	};
 	const struct qua_pad_drive *target_drv;
 	u32 target_pll;
-	u32 ctype = 0;
 
 	host->timing = ios->timing;
 	host->bus_width = ios->bus_width;
 	host->signal_voltage = ios->signal_voltage;
+
+	if (!host->native_clk) {
+		/*
+		 * Pre-HS200 path (default DTB): identical register footprint
+		 * to the previously validated driver -- PWREN, CTYPE and the
+		 * DW-MSHC divider only. PLL, phases and pads stay as the
+		 * bootloader left them.
+		 */
+		qua_writel(host, ios->power_mode == MMC_POWER_OFF ? 0 : 1,
+			   QUA_PWREN);
+		qua_set_bus_width(host, ios->bus_width);
+		if (ios->power_mode == MMC_POWER_OFF) {
+			qua_update_clock(host, 0, MMC_TIMING_LEGACY);
+			return;
+		}
+		if (ios->clock != host->req_clock || host->clock == ~0U)
+			qua_update_clock(host, ios->clock, ios->timing);
+		if (ios->clock)
+			qua_log_ios(host, ios);
+		return;
+	}
 
 	if (ios->power_mode == MMC_POWER_OFF) {
 		qua_update_clock(host, 0, MMC_TIMING_LEGACY);
@@ -1327,7 +1391,7 @@ static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 		host->hs200_tuned = false;
 		qua_set_phase(host, 0, 0);
 		qua_set_pll(host, QUA_PLL_CODE_80M);
-		qua_set_pad_driving(host, &drv_legacy);
+		qua_set_pad_driving(host, &qua_drv_legacy);
 		return;
 	}
 
@@ -1336,15 +1400,11 @@ static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	qua_writel(host, 0, QUA_DQS_CTRL1);
 	qua_writel(host, 0, QUA_PAD_CTL); /* Fixed 1.8 V pads */
 	qua_writel(host, QUA_UHS_18V, QUA_UHSREG);
-
-	if (ios->bus_width == MMC_BUS_WIDTH_8)
-		ctype = QUA_CTYPE_8BIT;
-	else if (ios->bus_width == MMC_BUS_WIDTH_4)
-		ctype = QUA_CTYPE_4BIT;
-	qua_writel(host, ctype, QUA_CTYPE);
+	qua_set_bus_width(host, ios->bus_width);
 
 	/*
-	 * Select PLL and pad driving based on timing and requested frequency:
+	 * Select PLL and pad driving based on timing and requested frequency
+	 * (4.1.17 BSP mmc_Tuning_HS200 / mmc_Tuning_HS / card init):
 	 * - HS200 at > 52 MHz: 200 MHz PLL (0xa6), pddrive_nf_s2, div=0 bypass
 	 * - Legacy at <= 400 kHz: 80 MHz PLL (0x46), 0x33 legacy pad driving
 	 * - High Speed / HS200 52 MHz intermediate step: 100 MHz PLL (0x57),
@@ -1352,13 +1412,13 @@ static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	 */
 	if (ios->timing == MMC_TIMING_MMC_HS200 && ios->clock > 52000000) {
 		target_pll = QUA_PLL_CODE_200M;
-		target_drv = &host->drv_s2;
+		target_drv = qua_drv_s2(host);
 	} else if (ios->timing == MMC_TIMING_LEGACY && ios->clock <= 400000) {
 		target_pll = QUA_PLL_CODE_80M;
-		target_drv = &drv_legacy;
+		target_drv = &qua_drv_legacy;
 	} else {
 		target_pll = QUA_PLL_CODE_100M;
-		target_drv = host->drv_s0.enabled ? &host->drv_s0 : &drv_legacy;
+		target_drv = qua_drv_s0(host);
 	}
 
 	if (target_pll != host->pll_code) {
@@ -1382,14 +1442,20 @@ static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 /*
  * Qua Station eMMC VCCQ is fixed at 1.8 V on the PCB (verified in factory
  * QuaStation-AndroidExtract.dts and 4.1.17 BSP EMMC_PAD_CTL = 0).
- * Returning -EINVAL for 3.3V/1.2V instructs the MMC core to use 1.8 V from
- * initial power-up and for HS200.
+ *
+ * Native (HS200) mode: returning -EINVAL for 3.3V/1.2V makes the MMC core
+ * settle on 1.8 V from power-up, which mmc_select_hs200() requires.
+ * Legacy mode: behave like the previous driver (which had no callback) and
+ * accept any request without touching hardware.
  */
 static int qua_start_signal_voltage_switch(struct mmc_host *mmc,
 					   struct mmc_ios *ios)
 {
 	struct qua_rtkemmc *host = mmc_priv(mmc);
 	int ret;
+
+	if (!host->native_clk)
+		return 0;
 
 	if (ios->signal_voltage != MMC_SIGNAL_VOLTAGE_180)
 		return -EINVAL;
@@ -1459,97 +1525,161 @@ static int qua_find_best_phase(u32 window, u8 *out_start, u8 *out_len)
 }
 
 /*
- * Standard HS200 tuning via CMD21 (MMC_SEND_TUNING_BLOCK_HS200) and the
- * JEDEC 128-byte (8-bit) / 64-byte (4-bit) tuning block pattern.
- *
- * Three-stage RTD1295 PLL phase sweep (VP0 TX, VP1 RX, 0..31 each):
- *   1. TX coarse sweep (VP0=0..31, VP1=0): pass if CMD21 response has no error.
- *   2. RX full sweep (VP0=best_tx, VP1=0..31): pass if CMD21 + 128B pattern match.
- *   3. TX refinement sweep over stage-1 passing phases with VP1=best_rx.
- *   4. Multi-shot verification at final (best_tx, best_rx).
- *
- * On initial bring-up failure, HS200 capability is dropped cleanly so the
- * MMC core falls back to High Speed on the retry pass from f_min.
+ * Sweep TX (VP0) over all 32 phases with RX (VP1) fixed at @rx.
+ * cmd_only: pass if the CMD21 command/response phase is clean (the BSP uses
+ * CMD13 for this stage); otherwise require the full 128-byte pattern match.
+ * If @only is non-zero, phases outside that mask are skipped.
  */
-static int qua_execute_tuning(struct mmc_host *mmc, u32 opcode)
+static u32 qua_sweep_tx(struct mmc_host *mmc, u32 opcode, int rx,
+			bool cmd_only, u32 only)
 {
 	struct qua_rtkemmc *host = mmc_priv(mmc);
-	bool is_retune = !mmc->doing_init_tune;
-	u8 prev_tx = host->tx_phase;
-	u8 prev_rx = host->rx_phase;
-	bool prev_valid = host->hs200_tuned;
-	u32 tx_win = 0, rx_win = 0, tx2_win = 0;
-	u8 tx_start = 0, tx_len = 0, rx_start = 0, rx_len = 0;
-	u8 tx2_start = 0, tx2_len = 0;
-	int best_tx, best_rx, best_tx2, final_tx;
-	int i, cmd_err, err = 0;
+	u32 win = 0;
+	int i, err, cmd_err;
 
-	if (opcode != MMC_SEND_TUNING_BLOCK_HS200)
-		return -EINVAL;
-
-	if (is_retune)
-		host->retune_count++;
-
-	/* Ensure 200 MHz HS200 PLL, bypass divider, and HS200 pad drive. */
-	qua_set_pll(host, QUA_PLL_CODE_200M);
-	qua_set_pad_driving(host, &host->drv_s2);
-	qua_update_clock(host, mmc->ios.clock ? mmc->ios.clock : QUA_PLL_NOM_200M,
-			 MMC_TIMING_MMC_HS200);
-
-	host->tuning = true;
-	qua_set_phase(host, 0, 0);
-
-	/* Stage 1: TX phase sweep (command/response CRC pass). */
+	qua_set_phase(host, -1, rx);
 	for (i = 0; i < QUA_NR_PHASES; i++) {
+		if (only && !(only & BIT(i)))
+			continue;
 		qua_set_phase(host, i, -1);
 		cmd_err = 0;
-		mmc_send_tuning(mmc, opcode, &cmd_err);
-		if (!cmd_err)
-			tx_win |= BIT(i);
+		err = mmc_send_tuning(mmc, opcode, &cmd_err);
+		if (cmd_only ? !cmd_err : !err)
+			win |= BIT(i);
 	}
-	best_tx = qua_find_best_phase(tx_win, &tx_start, &tx_len);
-	if (best_tx < 0)
-		goto fail;
+	return win;
+}
 
-	/* Stage 2: RX phase sweep (full CMD21 128-byte pattern match). */
-	qua_set_phase(host, best_tx, -1);
+/* Sweep RX (VP1) over all 32 phases with TX fixed; full pattern match. */
+static u32 qua_sweep_rx(struct mmc_host *mmc, u32 opcode, int tx)
+{
+	struct qua_rtkemmc *host = mmc_priv(mmc);
+	u32 win = 0;
+	int i;
+
+	qua_set_phase(host, tx, -1);
 	for (i = 0; i < QUA_NR_PHASES; i++) {
 		qua_set_phase(host, -1, i);
 		if (!mmc_send_tuning(mmc, opcode, NULL))
-			rx_win |= BIT(i);
+			win |= BIT(i);
 	}
-	best_rx = qua_find_best_phase(rx_win, &rx_start, &rx_len);
-	if (best_rx < 0)
-		goto fail;
+	return win;
+}
 
-	/* Stage 3: TX refinement sweep over stage-1 passing phases. */
-	qua_set_phase(host, -1, best_rx);
-	for (i = 0; i < QUA_NR_PHASES; i++) {
-		if (!(tx_win & BIT(i)))
-			continue;
-		qua_set_phase(host, i, -1);
-		if (!mmc_send_tuning(mmc, opcode, NULL))
-			tx2_win |= BIT(i);
-	}
-	best_tx2 = qua_find_best_phase(tx2_win, &tx2_start, &tx2_len);
-	if (best_tx2 >= 0) {
-		final_tx = best_tx2;
-		tx_start = tx2_start;
-		tx_len = tx2_len;
-	} else {
-		final_tx = best_tx;
-	}
+static int qua_verify_phases(struct mmc_host *mmc, u32 opcode, int tx, int rx,
+			     int shots)
+{
+	struct qua_rtkemmc *host = mmc_priv(mmc);
+	int i, err;
 
-	/* Stage 4: Apply final phases and verify 3 consecutive CMD21 reads. */
-	qua_set_phase(host, final_tx, best_rx);
-	for (i = 0; i < 3; i++) {
+	qua_set_phase(host, tx, rx);
+	for (i = 0; i < shots; i++) {
 		err = mmc_send_tuning(mmc, opcode, NULL);
 		if (err)
+			return err;
+	}
+	return 0;
+}
+
+/*
+ * One complete HS200 phase search. Follows 4.1.17 BSP rtkemmc_phase_tuning()
+ * semantics for the DT "phase_tuning = <tx rx>" switches:
+ *   - a switch of 0 inherits the bootloader phase (PHASE_INHERITED,
+ *     VP0_saved/VP1_saved captured from SYS_PLL_EMMC1 before init);
+ *   - a switch of 1 sweeps that phase over 0..31;
+ *   - the TX sweep keeps the current (inherited) RX phase, as the BSP does.
+ * Extensions over the BSP (all using standard CMD21 instead of CMD13/CMD18):
+ *   - <0 0> is verified with CMD21 and falls back to a full sweep on failure;
+ *   - if the TX sweep finds nothing at the inherited RX, a coarse 2-D search
+ *     (RX step 4) picks a usable RX first;
+ *   - TX is refined with the full pattern at the chosen RX;
+ *   - the final pair must pass 3 consecutive CMD21 reads.
+ */
+static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
+			     int start_rx, bool force_sweep)
+{
+	struct qua_rtkemmc *host = mmc_priv(mmc);
+	bool tx_tune = force_sweep || host->dt_tx_tuning;
+	bool rx_tune = force_sweep || host->dt_rx_tuning;
+	u32 tx_win = 0, rx_win = 0, tx2_win = 0;
+	u8 tx_start = 0, tx_len = 0, rx_start = 0, rx_len = 0;
+	u8 st, len, best_len = 0;
+	int best_tx = start_tx, best_rx = start_rx, best;
+	int rx, err;
+
+	if (!tx_tune && !rx_tune) {
+		err = qua_verify_phases(mmc, opcode, start_tx, start_rx, 3);
+		if (!err) {
+			host->last_tx_win = 0;
+			host->last_tx2_win = 0;
+			host->last_rx_win = 0;
+			host->last_tx_start = start_tx;
+			host->last_tx_len = 0;
+			host->last_rx_start = start_rx;
+			host->last_rx_len = 0;
+			dev_info(host->dev,
+				 "HS200 inherited phases TX=%d RX=%d verified (phase_tuning=<0 0>)\n",
+				 start_tx, start_rx);
+			goto done;
+		}
+		dev_warn(host->dev,
+			 "HS200 inherited phases TX=%d RX=%d failed (%d), running full sweep\n",
+			 start_tx, start_rx, err);
+		tx_tune = true;
+		rx_tune = true;
+	}
+
+	/* Stage 1: TX sweep at the inherited/current RX phase. */
+	if (tx_tune) {
+		tx_win = qua_sweep_tx(mmc, opcode, start_rx, true, 0);
+		if (!tx_win && rx_tune) {
+			/* Coarse 2-D fallback: find an RX that lets CMD through. */
+			for (rx = 0; rx < QUA_NR_PHASES; rx += 4) {
+				u32 w = qua_sweep_tx(mmc, opcode, rx, true, 0);
+
+				if (qua_find_best_phase(w, &st, &len) >= 0 &&
+				    len > best_len) {
+					best_len = len;
+					tx_win = w;
+					start_rx = rx;
+				}
+			}
+			if (tx_win)
+				dev_info(host->dev,
+					 "HS200 TX sweep empty at inherited RX, using RX=%d (TX win=%#010x)\n",
+					 start_rx, tx_win);
+		}
+		best_tx = qua_find_best_phase(tx_win, &tx_start, &tx_len);
+		if (best_tx < 0)
 			goto fail;
 	}
 
-	host->tuning = false;
-	host->hs200_tuned = true;
+	/* Stage 2: RX sweep (full CMD21 128-byte pattern match). */
+	if (rx_tune) {
+		rx_win = qua_sweep_rx(mmc, opcode, best_tx);
+		best_rx = qua_find_best_phase(rx_win, &rx_start, &rx_len);
+		if (best_rx < 0)
+			goto fail;
+	} else {
+		best_rx = start_rx;
+	}
+
+	/* Stage 3: TX refinement over stage-1 passes with the final RX. */
+	if (tx_tune) {
+		tx2_win = qua_sweep_tx(mmc, opcode, best_rx, false, tx_win);
+		best = qua_find_best_phase(tx2_win, &st, &len);
+		if (best >= 0) {
+			best_tx = best;
+			tx_start = st;
+			tx_len = len;
+		}
+	}
+
+	/* Stage 4: final verification. */
+	err = qua_verify_phases(mmc, opcode, best_tx, best_rx, 3);
+	if (err)
+		goto fail;
+
 	host->last_tx_win = tx_win;
 	host->last_tx2_win = tx2_win;
 	host->last_rx_win = rx_win;
@@ -1559,53 +1689,145 @@ static int qua_execute_tuning(struct mmc_host *mmc, u32 opcode)
 	host->last_rx_len = rx_len;
 
 	dev_info(host->dev,
-		 "HS200 %s OK: TX win=%#010x ref=%#010x (start=%u len=%u -> %d), RX win=%#010x (start=%u len=%u -> %d), PLL1=%#08x PLL3=%#08x CKGEN=%#08x CLKDIV=%#x\n",
-		 is_retune ? "retune" : "tuning",
-		 tx_win, tx2_win, tx_start, tx_len, final_tx,
-		 rx_win, rx_start, rx_len, best_rx,
+		 "HS200 tuning OK: TX %s win=%#010x ref=%#010x (start=%u len=%u -> %d), RX %s win=%#010x (start=%u len=%u -> %d), PLL1=%#08x PLL3=%#08x CKGEN=%#08x CLKDIV=%#x\n",
+		 tx_tune ? "swept" : "inherited", tx_win, tx2_win,
+		 tx_start, tx_len, best_tx,
+		 rx_tune ? "swept" : "inherited", rx_win,
+		 rx_start, rx_len, best_rx,
 		 qua_crt_readl(host, QUA_CRT_PLL_EMMC1),
 		 qua_crt_readl(host, QUA_CRT_PLL_EMMC3),
 		 qua_readl(host, QUA_CKGEN_CTL),
 		 qua_readl(host, QUA_CLKDIV));
-
-	if (tx_len < 3 || rx_len < 3)
+	if ((tx_tune && tx_len < 3) || (rx_tune && rx_len < 3))
 		dev_warn(host->dev,
 			 "HS200 tuning narrow eye warning: tx_len=%u rx_len=%u\n",
 			 tx_len, rx_len);
+done:
 	return 0;
 
 fail:
-	host->tuning = false;
+	host->last_tx_win = tx_win;
+	host->last_tx2_win = tx2_win;
+	host->last_rx_win = rx_win;
 	dev_err(host->dev,
-		"HS200 %s failed: TX win=%#010x ref=%#010x RX win=%#010x err=%d PLL1=%#08x PLL3=%#08x CKGEN=%#08x\n",
-		is_retune ? "retune" : "tuning",
-		tx_win, tx2_win, rx_win, err,
+		"HS200 tuning failed: TX win=%#010x ref=%#010x RX win=%#010x PLL1=%#08x PLL3=%#08x CKGEN=%#08x\n",
+		tx_win, tx2_win, rx_win,
 		qua_crt_readl(host, QUA_CRT_PLL_EMMC1),
 		qua_crt_readl(host, QUA_CRT_PLL_EMMC3),
 		qua_readl(host, QUA_CKGEN_CTL));
+	return -EIO;
+}
+
+/* Program 200 MHz PLL, HS200 pad drive and bypass divider. */
+static void qua_enter_hs200_clock(struct qua_rtkemmc *host)
+{
+	struct mmc_host *mmc = host->mmc;
+
+	qua_set_pll(host, QUA_PLL_CODE_200M);
+	qua_set_pad_driving(host, qua_drv_s2(host));
+	qua_update_clock(host, mmc->ios.clock ? mmc->ios.clock : QUA_PLL_NOM_200M,
+			 MMC_TIMING_MMC_HS200);
+}
+
+/*
+ * Standard HS200 tuning via CMD21 (MMC_SEND_TUNING_BLOCK_HS200) and the
+ * JEDEC 128-byte (8-bit) / 64-byte (4-bit) tuning block pattern; see
+ * qua_tuning_search() for the phase search itself.
+ *
+ * Recovery:
+ *   - after any failed search, CMD12 is sent via mmc_send_abort_tuning();
+ *   - re-tune failure: previous phases are restored and kept if they still
+ *     pass CMD21 verification;
+ *   - re-initialisation (mmc_hw_reset/resume, card already bound): one more
+ *     search after a full CRT controller reset;
+ *   - initial bring-up failure: HS200 is dropped so the MMC core's retry
+ *     pass from f_min brings the card up in High Speed.
+ */
+static int qua_execute_tuning(struct mmc_host *mmc, u32 opcode)
+{
+	struct qua_rtkemmc *host = mmc_priv(mmc);
+	bool is_retune = !mmc->doing_init_tune;
+	bool prev_valid = host->hs200_tuned;
+	u8 prev_tx = host->tx_phase;
+	u8 prev_rx = host->rx_phase;
+	int start_tx, start_rx, err;
+
+	if (opcode != MMC_SEND_TUNING_BLOCK_HS200 || !host->native_clk)
+		return -EINVAL;
+
+	if (is_retune)
+		host->retune_count++;
 
 	if (is_retune && prev_valid) {
-		dev_warn(host->dev,
-			 "restoring previous HS200 phases TX=%u RX=%u after retune failure\n",
-			 prev_tx, prev_rx);
+		start_tx = prev_tx;
+		start_rx = prev_rx;
+	} else {
+		start_tx = host->boot_tx_phase;
+		start_rx = host->boot_rx_phase;
+	}
+
+	qua_enter_hs200_clock(host);
+	host->tuning = true;
+	host->hs200_tuned = false;
+	err = qua_tuning_search(mmc, opcode, start_tx, start_rx, is_retune);
+	if (err) {
+		qua_soft_reset(host);
+		mmc_send_abort_tuning(mmc, opcode);
+
+		if (!is_retune && mmc->card) {
+			dev_warn(host->dev,
+				 "HS200 re-init tuning failed, retrying after CRT reset\n");
+			qua_crt_reset(host);
+			qua_set_ios(mmc, &mmc->ios);
+			qua_enter_hs200_clock(host);
+			err = qua_tuning_search(mmc, opcode, host->boot_tx_phase,
+						host->boot_rx_phase, true);
+			if (err) {
+				qua_soft_reset(host);
+				mmc_send_abort_tuning(mmc, opcode);
+			}
+		}
+	}
+	host->tuning = false;
+
+	if (!err) {
+		host->hs200_tuned = true;
+		return 0;
+	}
+
+	if (is_retune && prev_valid) {
+		qua_soft_reset(host);
+		host->tuning = true;
+		err = qua_verify_phases(mmc, opcode, prev_tx, prev_rx, 3);
+		host->tuning = false;
+		if (!err) {
+			dev_warn(host->dev,
+				 "HS200 retune failed; previous phases TX=%u RX=%u still verify, keeping them\n",
+				 prev_tx, prev_rx);
+			host->hs200_tuned = true;
+			return 0;
+		}
+		dev_err(host->dev,
+			"HS200 retune failed and previous phases TX=%u RX=%u no longer verify\n",
+			prev_tx, prev_rx);
 		qua_soft_reset(host);
 		qua_set_phase(host, prev_tx, prev_rx);
 		return -EIO;
 	}
 
 	/*
-	 * Safe fallback to High Speed on initial bring-up failure: drop HS200
-	 * capability and cap f_max to 52 MHz so the MMC core's next probe pass
-	 * from f_min (300 kHz) brings the card up cleanly in High Speed mode.
+	 * Safe fallback to High Speed: drop HS200 capability and cap f_max to
+	 * 52 MHz so the MMC core's next init pass brings the card up cleanly
+	 * in High Speed mode (first scan: mmc_rescan retries from f_min;
+	 * re-init: the next mmc_hw_reset attempt).
 	 */
 	dev_warn(host->dev,
 		 "disabling HS200 capability and falling back to High Speed\n");
 	mmc->caps2 &= ~MMC_CAP2_HS200;
 	mmc->f_max = min(mmc->f_max, 52000000U);
-	host->hs200_tuned = false;
 	qua_set_phase(host, 0, 0);
 	qua_set_pll(host, QUA_PLL_CODE_100M);
-	qua_set_pad_driving(host, &host->drv_s0);
+	qua_set_pad_driving(host, qua_drv_s0(host));
 	qua_hw_init(host);
 	return -EIO;
 }
@@ -1651,6 +1873,9 @@ static int qua_debugfs_status_show(struct seq_file *s, void *unused)
 		   mmc->caps2,
 		   (mmc->caps2 & MMC_CAP2_HS200_1_8V_SDR) ? "yes" : "no");
 	seq_printf(s, "f_min/f_max:     %u / %u Hz\n", mmc->f_min, mmc->f_max);
+	seq_printf(s, "clock_mode:      %s (speed-step=%d phase_tuning=<%d %d>)\n",
+		   host->native_clk ? "native-pll" : "legacy-ciu",
+		   host->speed_step, host->dt_tx_tuning, host->dt_rx_tuning);
 	seq_printf(s, "timing:          %s\n", qua_timing_name(host->timing));
 	seq_printf(s, "bus_width:       %u-bit\n",
 		   qua_bus_width_bits(host->bus_width));
@@ -1720,25 +1945,18 @@ static inline void qua_debugfs_remove(struct qua_rtkemmc *host) {}
 #endif
 
 static void qua_parse_pad_drive(struct device_node *np, const char *prop,
-				struct qua_pad_drive *drv,
-				u8 def_clk, u8 def_cmd, u8 def_data, u8 def_ds)
+				struct qua_pad_drive *drv)
 {
 	u32 arr[5];
 
-	drv->enabled = true;
-	drv->clk = def_clk;
-	drv->cmd = def_cmd;
-	drv->data = def_data;
-	drv->ds = def_ds;
-
+	/* Missing property == BSP "no driving nf_sX" -> enabled = 0. */
+	memset(drv, 0, sizeof(*drv));
 	if (!of_property_read_u32_array(np, prop, arr, 5)) {
 		drv->enabled = arr[0] != 0;
-		if (drv->enabled) {
-			drv->clk = arr[1] & 0xff;
-			drv->cmd = arr[2] & 0xff;
-			drv->data = arr[3] & 0xff;
-			drv->ds = arr[4] & 0xff;
-		}
+		drv->clk = arr[1] & 0xff;
+		drv->cmd = arr[2] & 0xff;
+		drv->data = arr[3] & 0xff;
+		drv->ds = arr[4] & 0xff;
 	}
 }
 
@@ -1767,6 +1985,7 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	struct mmc_host *mmc;
 	struct resource *res;
 	u32 phase_arr[2];
+	u32 speed_step;
 	u32 pll1;
 	bool hs200_enabled;
 	int ret;
@@ -1840,15 +2059,21 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	host->is_a01_plus = host->chip_rev >= QUA_CHIP_REV_A01;
 
 	/* Parse Qua Station BSP DT properties. */
-	qua_parse_pad_drive(np, "pddrive_nf_s0", &host->drv_s0,
-			    0x77, 0x77, 0x77, 0x33);
-	qua_parse_pad_drive(np, "pddrive_nf_s2", &host->drv_s2,
-			    0xbb, 0xbb, 0xbb, 0x33);
+	qua_parse_pad_drive(np, "pddrive_nf_s0", &host->drv_s0);
+	qua_parse_pad_drive(np, "pddrive_nf_s2", &host->drv_s2);
+	/*
+	 * phase_tuning = <tx rx>: 1 = sweep, 0 = inherit bootloader phase
+	 * (4.1.17 PHASE_INHERITED). Absent: sweep both (4.9.119 default).
+	 */
+	host->dt_tx_tuning = true;
+	host->dt_rx_tuning = true;
 	if (!of_property_read_u32_array(np, "phase_tuning", phase_arr, 2)) {
 		host->dt_tx_tuning = phase_arr[0] != 0;
 		host->dt_rx_tuning = phase_arr[1] != 0;
 	}
-	of_property_read_u32(np, "speed-step", &host->speed_step);
+	host->speed_step = -1;
+	if (!of_property_read_u32(np, "speed-step", &speed_step))
+		host->speed_step = speed_step;
 
 	mmc->ops = &qua_mmc_ops;
 	mmc->f_min = 300000;
@@ -1871,38 +2096,84 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	if (ret)
 		goto destroy_wq;
 
+	/*
+	 * speed-step (4.1.17 BSP probe): 0 = SDR50 (no DDR, no HS200),
+	 * 1 = DDR50 (no HS200), 2 = HS200, 3 = HS400 -> HS200 here.
+	 */
+	switch (host->speed_step) {
+	case 0:
+		mmc->caps &= ~(MMC_CAP_UHS_DDR50 | MMC_CAP_1_8V_DDR);
+		fallthrough;
+	case 1:
+		mmc->caps2 &= ~MMC_CAP2_HS200;
+		break;
+	case 2:
+	case 3:
+		mmc->caps2 |= MMC_CAP2_HS200_1_8V_SDR;
+		break;
+	default:
+		break;
+	}
+
 	/* Never advertise HS400 in this driver. */
 	mmc->caps2 &= ~(MMC_CAP2_HS400 | MMC_CAP2_HS400_ES |
 			MMC_CAP2_HS200_1_2V_SDR);
 
 	/* Apply runtime hs200 module parameter override if explicitly set. */
-	if (qua_hs200 == 1) {
+	if (qua_hs200 == 1)
 		mmc->caps2 |= MMC_CAP2_HS200_1_8V_SDR;
-		if (mmc->f_max < QUA_PLL_NOM_200M)
-			mmc->f_max = QUA_PLL_NOM_200M;
-	} else if (qua_hs200 == 0) {
+	else if (qua_hs200 == 0)
 		mmc->caps2 &= ~MMC_CAP2_HS200;
-	}
+
+	hs200_enabled = !!(mmc->caps2 & MMC_CAP2_HS200_1_8V_SDR);
+	host->native_clk = hs200_enabled;
+
+	/*
+	 * HS200 enabled via speed-step/module parameter on a DTB that still
+	 * carries the stable max-frequency (<= 52 MHz): lift it to 200 MHz,
+	 * otherwise HS200 would run at the DT cap.
+	 */
+	if (hs200_enabled && mmc->f_max <= 52000000)
+		mmc->f_max = QUA_PLL_NOM_200M;
 
 	if (qua_max_freq)
 		mmc->f_max = qua_max_freq;
 
-	hs200_enabled = !!(mmc->caps2 & MMC_CAP2_HS200_1_8V_SDR);
-	if (hs200_enabled)
+	if (hs200_enabled) {
 		mmc->f_max = min(mmc->f_max, QUA_PLL_NOM_200M);
-	else
-		mmc->f_max = min(mmc->f_max, 52000000U);
+	} else {
+		unsigned long ciu_rate = clk_get_rate(host->ciu_clk);
 
-	/* Capture bootloader-configured PLL phases before resetting to 0. */
+		/* Pre-HS200 limit: what ciu_clk / 2 can deliver. */
+		mmc->f_max = min(mmc->f_max, 52000000U);
+		if (ciu_rate)
+			mmc->f_max = min_t(unsigned long, mmc->f_max,
+					   ciu_rate / 2);
+	}
+
+	/*
+	 * Capture bootloader-configured PLL phases (4.1.17 PHASE_INHERITED:
+	 * VP0_saved = PLL_EMMC1[7:3], VP1_saved = PLL_EMMC1[12:8]).
+	 */
 	pll1 = qua_crt_readl(host, QUA_CRT_PLL_EMMC1);
 	host->boot_tx_phase = FIELD_GET(QUA_PLL1_TX_PHASE, pll1);
 	host->boot_rx_phase = FIELD_GET(QUA_PLL1_RX_PHASE, pll1);
+	host->tx_phase = host->boot_tx_phase;
+	host->rx_phase = host->boot_rx_phase;
+	host->pll_code = FIELD_GET(QUA_PLL3_SSC_DIV_N,
+				   qua_crt_readl(host, QUA_CRT_PLL_EMMC3));
+	host->pll_nom_hz = qua_pll_nom_rate(host->pll_code);
+	host->pll_calc_hz = qua_pll_calc_rate(host->pll_code);
 
-	/* Initialize PLL to 80 MHz with phase (0, 0) before card probe. */
-	host->tx_phase = 0;
-	host->rx_phase = 0;
-	qua_set_pll(host, QUA_PLL_CODE_80M);
-	qua_set_phase(host, 0, 0);
+	if (host->native_clk) {
+		/*
+		 * BSP card init: PLL_EMMC1 phases -> 0 (rtkemmc_chk_card_insert
+		 * writes 3 = BIAS_EN|PHRT0), 80 MHz PLL for identification.
+		 */
+		host->pll_code = ~0U;
+		qua_set_pll(host, QUA_PLL_CODE_80M);
+		qua_set_phase(host, 0, 0);
+	}
 	qua_hw_init(host);
 
 	platform_set_drvdata(pdev, mmc);
@@ -1913,14 +2184,19 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	qua_debugfs_init(host);
 
 	dev_info(dev,
-		 "RTD1295 native eMMC (DW %04x, rev %#x): 512 KiB DMA bounce, hs200=%s (param=%d), f_max=%u Hz, boot phases TX=%u RX=%u, s0=%02x/%02x/%02x/%02x s2=%02x/%02x/%02x/%02x\n",
+		 "RTD1295 native eMMC (DW %04x, rev %#x): 512 KiB DMA bounce, hs200=%s (param=%d speed-step=%d), clk=%s, f_max=%u Hz, boot phases TX=%u RX=%u, phase_tuning=<%d %d>, s0=%s%02x/%02x/%02x/%02x s2=%s%02x/%02x/%02x/%02x\n",
 		 qua_readl(host, QUA_VERID) & 0xffff, host->chip_rev,
 		 hs200_enabled ? "enabled" : "disabled", qua_hs200,
+		 host->speed_step,
+		 host->native_clk ? "native-pll" : "legacy-ciu",
 		 mmc->f_max, host->boot_tx_phase, host->boot_rx_phase,
-		 host->drv_s0.clk, host->drv_s0.cmd,
-		 host->drv_s0.data, host->drv_s0.ds,
-		 host->drv_s2.clk, host->drv_s2.cmd,
-		 host->drv_s2.data, host->drv_s2.ds);
+		 host->dt_tx_tuning, host->dt_rx_tuning,
+		 host->drv_s0.enabled ? "" : "off:",
+		 qua_drv_s0(host)->clk, qua_drv_s0(host)->cmd,
+		 qua_drv_s0(host)->data, qua_drv_s0(host)->ds,
+		 host->drv_s2.enabled ? "" : "off:",
+		 qua_drv_s2(host)->clk, qua_drv_s2(host)->cmd,
+		 qua_drv_s2(host)->data, qua_drv_s2(host)->ds);
 	return 0;
 
 destroy_wq:
