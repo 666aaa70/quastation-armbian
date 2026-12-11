@@ -144,8 +144,49 @@ mkdir -p "$out/usb-rescue-hs200"
 cp "$out/Image-legacy-uboot.gz" "$out/usb-rescue-hs200/Image-legacy-uboot.gz"
 cp "$out/rtd1295-quastation-hs200.dtb" "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb"
 cp "$out/kernelrelease" "$out/usb-rescue-hs200/kernelrelease"
-python3 "$root/image/make-rescue-profile.py" "$out/usb-rescue-hs200/Image-legacy-uboot.gz" \
-  "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb" "$out/usb-rescue-hs200/rescue-profile.json"
+hs200_initrd="$(dirname "$out")/QuaStation-maintenance-initramfs.uImage"
+if [ -s "$hs200_initrd" ]; then
+  cp "$hs200_initrd" "$out/usb-rescue-hs200/QuaStation-maintenance-initramfs.uImage"
+  python3 "$root/image/make-rescue-profile.py" --ram-only-trial \
+    --initrd "$out/usb-rescue-hs200/QuaStation-maintenance-initramfs.uImage" \
+    "$out/usb-rescue-hs200/Image-legacy-uboot.gz" \
+    "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb" \
+    "$out/usb-rescue-hs200/rescue-profile.json"
+else
+  rm -f "$out/usb-rescue-hs200/QuaStation-maintenance-initramfs.uImage"
+  python3 "$root/image/make-rescue-profile.py" --ram-only-trial \
+    "$out/usb-rescue-hs200/Image-legacy-uboot.gz" \
+    "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb" \
+    "$out/usb-rescue-hs200/rescue-profile.json"
+fi
+python3 - "$out/usb-rescue-hs200" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+p = json.loads((d / 'rescue-profile.json').read_text())
+lines = [
+    'KDDI Qua Station HS200 RAM-Only Trial Bundle',
+    '==========================================',
+    f'Kernel release: {p["kernelrelease"]}',
+    f'Profile nonce:  {p["nonce"]}',
+    f'RAM-only trial: {p["ram_only_trial"]} (writable eMMC rootfs prohibited)',
+    f'Initrd bundled: {p["initrd_bundled"]} (required before booting)',
+    '',
+    'Safe bootargs (NO root=/dev/mmcblk0p2, NO rw):',
+    '  ' + p['normal']['bootargs'],
+    '',
+    'Artifacts (raw bytes / hex size for U-Boot usbrecv / sha256):',
+]
+for name in ('Image-legacy-uboot.gz', 'rtd1295-quastation-hs200.dtb',
+             'QuaStation-maintenance-initramfs.uImage'):
+    f = d / name
+    if f.is_file():
+        data = f.read_bytes()
+        lines.append(f'  {name}: {len(data)} bytes (0x{len(data):x}) sha256={hashlib.sha256(data).hexdigest()}')
+    else:
+        lines.append(f'  {name}: <NOT BUNDLED - build via scripts/build-maintenance-initramfs.sh or supply separately>')
+(d / 'TRIAL-BOOT-INFO.txt').write_text('\n'.join(lines) + '\n')
+PY
 for module in gpu gpu/i2c gpu/dma-limit video/ve1 video/ion; do
   mkdir -p "$out/qua-modules/$module"
   make -C "$tree" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" \

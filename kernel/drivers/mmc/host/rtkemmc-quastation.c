@@ -22,9 +22,11 @@
 #include <linux/mmc/host.h>
 #include <linux/mmc/mmc.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regulator/consumer.h>
+#include <linux/reset.h>
 #include <linux/scatterlist.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -63,6 +65,7 @@
 #define QUA_TCBCNT		0x05c
 #define QUA_TBBCNT		0x060
 #define QUA_VERID		0x06c
+#define QUA_HCON		0x070
 #define QUA_UHSREG		0x074
 #define QUA_BMOD		0x080
 #define QUA_DBADDR		0x088
@@ -89,9 +92,8 @@
 #define QUA_PDRIVE_NF4		0x630
 
 /* Realtek CRT registers (base 0x98000000, crt_sys_reg.h / reg_sys.h) */
-#define QUA_CRT_SOFT_RESET2	0x004
-#define  QUA_RSTN_EMMC		BIT(11)
 #define QUA_CRT_GROUP1_CK_SEL	0x018
+#define  QUA_GROUP1_SCLK_SEL	BIT(0) /* bit 1 is voclk_sel; never clobber */
 #define QUA_CRT_PLL_EMMC1	0x1f0
 #define  QUA_PLL1_BIAS_EN	BIT(0)
 #define  QUA_PLL1_PHRT0		BIT(1)
@@ -127,10 +129,12 @@
 #define QUA_PLL_NOM_80M		80000000U
 #define QUA_PLL_NOM_100M	100000000U
 #define QUA_PLL_NOM_200M	200000000U
+#define QUA_SDR_SAFE_FREQ	25000000U
 
 #define QUA_NR_PHASES		32
 #define QUA_TUNING_TIMEOUT_MS	50
 #define QUA_NORMAL_TIMEOUT_MS	3000
+#define QUA_MAX_BUSY_TIMEOUT_MS	30000U
 
 /* DW-MSHC CTRL bits */
 #define QUA_CTRL_RESET		BIT(0)
@@ -141,7 +145,7 @@
 #define QUA_CTRL_INT_ENABLE	BIT(4)
 #define QUA_CTRL_USE_IDMAC	BIT(25)
 
-/* DW-MSHC CLKENA / CTYPE / UHSREG / BMOD bits */
+/* DW-MSHC CLKENA / CTYPE / UHSREG / BMOD / IDSTS / CARD_THR_CTL bits */
 #define QUA_CLKENA_CCLK_EN	BIT(0)
 #define QUA_CLKENA_CCLK_LP	BIT(16)
 #define QUA_CTYPE_4BIT		BIT(0)
@@ -149,6 +153,11 @@
 #define QUA_UHS_18V		BIT(0)
 #define QUA_BMOD_SWR		BIT(0)
 #define QUA_BMOD_DE		BIT(7)
+/* Only FBE is fatal; DU (BIT(4)) is expected on our non-OWN sentinel. */
+#define QUA_IDSTS_FBE		BIT(2)
+#define QUA_CARD_RD_THR_EN	BIT(0)
+#define QUA_CARD_THR_VAL(bytes)	(((u32)(bytes) << 16) | QUA_CARD_RD_THR_EN)
+#define QUA_CARD_THR_512	QUA_CARD_THR_VAL(512)
 
 /* DW-MSHC CMD bits */
 #define QUA_CMD_START		BIT(31)
@@ -209,19 +218,29 @@
 #define QUA_DES0_CH		BIT(4)
 #define QUA_DES0_OWN		BIT(31)
 
+/* Host fault isolation flags */
+#define QUA_FAULT_DMA_STUCK	BIT(0) /* DMA/FIFO reset failed; bounce/descs unsafe */
+#define QUA_FAULT_TUNING_LOST	BIT(1) /* Runtime retune + prev verify failed */
+#define QUA_FAULT_CLK_FAILED	BIT(2) /* PLL/clock switch failed */
+#define QUA_FAULT_CRT_FAILED	BIT(3) /* CRT reset failed to restore clocks/HW */
+
 /*
  * Runtime HS200 control:
  *   -1 (default): follow Device Tree (mmc-hs200-1_8v and max-frequency)
- *    0: force-disable HS200 (safe High Speed fallback even with HS200 DTB)
+ *    0: force-disable HS200 (safe 25 MHz SDR fallback even with HS200 DTB)
  *    1: force-enable 1.8V HS200 up to 200 MHz (experimental override on stock DTB)
  */
 static int qua_hs200 = -1;
 module_param_named(hs200, qua_hs200, int, 0444);
-MODULE_PARM_DESC(hs200, "HS200 control: -1=follow DT (default), 0=force off, 1=force on");
+MODULE_PARM_DESC(hs200, "HS200 control: -1=follow DT (default), 0=force off (25MHz SDR), 1=force on");
 
 static unsigned int qua_max_freq;
 module_param_named(max_freq, qua_max_freq, uint, 0444);
 MODULE_PARM_DESC(max_freq, "Optional max eMMC clock override in Hz (0=follow DT/hs200)");
+
+static unsigned int qua_min_tuning_window = 1;
+module_param_named(min_tuning_window, qua_min_tuning_window, uint, 0444);
+MODULE_PARM_DESC(min_tuning_window, "Minimum passing TX/RX phase window taps required for HS200 (default 1, warns <3)");
 
 struct qua_desc {
 	__le32 des0;
@@ -247,6 +266,8 @@ struct qua_rtkemmc {
 	void __iomem *misc;
 	struct clk *biu_clk;
 	struct clk *ciu_clk;
+	struct reset_control *rstc;
+	struct mutex state_lock; /* serializes clk gating, CRT reset & debugfs */
 	struct workqueue_struct *wq;
 	struct work_struct request_work;
 	struct mmc_request *mrq;
@@ -256,7 +277,12 @@ struct qua_rtkemmc {
 	dma_addr_t bounce_dma;
 
 	u32 chip_rev;
+	bool chip_rev_valid;
 	bool is_a01_plus;
+	bool biu_enabled;
+	bool ciu_enabled;
+	bool dma_needs_restart;
+	u32 fault_flags;
 
 	/* Clock / PLL / IOS state */
 	u32 pll_code;
@@ -298,6 +324,8 @@ struct qua_rtkemmc {
 	u8 last_tx_len;
 	u8 last_rx_start;
 	u8 last_rx_len;
+	u8 last_rx_win_tx;	/* TX phase at which last_rx_win was measured */
+	bool last_tuning_inherited;
 	bool tuning;
 	bool hs200_tuned;
 
@@ -309,6 +337,8 @@ struct qua_rtkemmc {
 	unsigned long retune_count;
 	unsigned long soft_resets;
 	unsigned long crt_resets;
+	unsigned long dma_restarts;
+	unsigned long fault_rejects;
 
 	struct dentry *debugfs_dir;
 };
@@ -422,6 +452,23 @@ static void qua_crt_writel(struct qua_rtkemmc *host, u32 value, u32 reg)
 	rtd129x_rbus_guard_unlock(flags);
 }
 
+/* Atomic read-modify-write on a shared CRT register under a single RBUS guard. */
+static void qua_crt_update_bits(struct qua_rtkemmc *host, u32 reg,
+				u32 mask, u32 val)
+{
+	unsigned long flags;
+	u32 cur;
+
+	rtd129x_rbus_guard_lock(&flags);
+	cur = readl(host->crt + reg);
+	cur = (cur & ~mask) | (val & mask);
+	dmb(sy);
+	writel_relaxed(0, host->sb2 + QUA_SB2_SYNC);
+	dmb(sy);
+	writel(cur, host->crt + reg);
+	rtd129x_rbus_guard_unlock(flags);
+}
+
 static void qua_sb2_sync(struct qua_rtkemmc *host)
 {
 	unsigned long flags;
@@ -493,27 +540,50 @@ static void qua_prepare_irq_state(struct qua_rtkemmc *host)
 
 static int qua_soft_reset(struct qua_rtkemmc *host)
 {
-	int ret;
+	int ret, bmod_ret;
+
+	if (!host->biu_enabled || !host->ciu_enabled)
+		return -EIO;
 
 	host->soft_resets++;
+	host->dma_needs_restart = true;
+
+	/* Halt IDMAC before asserting controller/FIFO/DMA resets. */
+	qua_writel(host, 0, QUA_BMOD);
 	ret = qua_ctrl_reset(host, QUA_CTRL_RESETS);
 	qua_writel(host, QUA_BMOD_SWR, QUA_BMOD);
-	qua_wait_bits(host, QUA_BMOD, QUA_BMOD_SWR, 0, 100);
+	bmod_ret = qua_wait_bits(host, QUA_BMOD, QUA_BMOD_SWR, 0, 100);
+	if (ret || bmod_ret) {
+		host->dma_errs++;
+		host->fault_flags |= QUA_FAULT_DMA_STUCK;
+		dev_err(host->dev,
+			"soft reset failed: ctrl_ret=%d bmod_ret=%d CTRL=%#x BMOD=%#x STATUS=%#x IDSTS=%#x\n",
+			ret, bmod_ret, qua_readl(host, QUA_CTRL),
+			qua_readl(host, QUA_BMOD), qua_readl(host, QUA_STATUS),
+			qua_readl(host, QUA_IDSTS));
+		/* Leave IDMAC disabled until CRT reset confirms DMA stopped. */
+		qua_writel(host, 0, QUA_BMOD);
+		return ret ? ret : bmod_ret;
+	}
+
 	qua_writel(host, QUA_CTRL_USE_IDMAC | QUA_CTRL_INT_ENABLE, QUA_CTRL);
 	qua_writel(host, QUA_BMOD_DE, QUA_BMOD);
 	qua_writel(host, 0, QUA_INTMASK);
 	qua_writel(host, 0, QUA_IDINTEN);
 	qua_writel(host, 0xffffffff, QUA_IDSTS);
+	qua_writel(host, QUA_CARD_THR_512, QUA_CARD_THR_CTL);
 	qua_prepare_irq_state(host);
-	if (!ret)
-		ret = qua_update_clk_cmd(host, false);
-	return ret;
+	host->fault_flags &= ~QUA_FAULT_DMA_STUCK;
+	return qua_update_clk_cmd(host, false);
 }
 
 static void qua_set_pad_driving(struct qua_rtkemmc *host,
 				const struct qua_pad_drive *drv)
 {
 	u32 data_word, nf3;
+
+	if (!host->biu_enabled)
+		return;
 
 	if (host->drv_valid &&
 	    host->drv_cur.clk == drv->clk &&
@@ -546,7 +616,7 @@ static void qua_set_phase(struct qua_rtkemmc *host, int tx, int rx)
 {
 	u32 ckgen, pll1, mask = 0, val = 0;
 
-	if (tx < 0 && rx < 0)
+	if ((tx < 0 && rx < 0) || !host->biu_enabled || !host->ciu_enabled)
 		return;
 
 	if (tx >= 0) {
@@ -584,19 +654,28 @@ static void qua_set_phase(struct qua_rtkemmc *host, int tx, int rx)
 /*
  * Program RTD1295 eMMC PLL (SYS_PLL_EMMC3[25:16]). 1:1 port of 4.1.17 BSP
  * rtkemmc_set_freq(): wait !busy, gate clk_en_emmc_ip, PLL_EMMC4 &= 0x06
- * (drop SSC_RSTB, keep PLL_RSTB/POW as-is), [<A01: GROUP1_CK_SEL=1],
- * PLL_EMMC3[31:16] = code, PLL_EMMC4 |= 0x01, [<A01: GROUP1_CK_SEL=0],
+ * (drop SSC_RSTB, keep PLL_RSTB/POW as-is), [<A01: GROUP1_CK_SEL bit0=1],
+ * PLL_EMMC3[31:16] = code, PLL_EMMC4 |= 0x01, [<A01: GROUP1_CK_SEL bit0=0],
  * [A01+: EMMC_DUMMY_SYS ^= BIT(30)], udelay(400), ungate.
  * PLL_EMMC1 (phases) and EMMC_CKGEN_CTL are intentionally not touched here.
- * Must be called from process context (uses clk_*).
+ * Must be called from process context (uses mutex + clk_*).
  */
 static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 {
 	u32 val;
-	int ret;
+	int ret = 0;
+
+	mutex_lock(&host->state_lock);
+
+	if (!host->biu_enabled || !host->ciu_enabled) {
+		host->clk_fail_errs++;
+		host->fault_flags |= QUA_FAULT_CLK_FAILED;
+		ret = -EIO;
+		goto out_unlock;
+	}
 
 	if (host->pll_code == pll_code)
-		return 0;
+		goto out_unlock;
 
 	if (qua_wait_bits(host, QUA_STATUS, QUA_STATUS_BUSY, 0, 500))
 		dev_warn(host->dev,
@@ -604,6 +683,7 @@ static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 			 pll_code, qua_readl(host, QUA_STATUS));
 
 	clk_disable_unprepare(host->ciu_clk);
+	host->ciu_enabled = false;
 
 	val = qua_crt_readl(host, QUA_CRT_PLL_EMMC4) &
 	      (QUA_PLL4_SSC_PLL_POW | QUA_PLL4_SSC_PLL_RSTB);
@@ -614,7 +694,8 @@ static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 	qua_crt_writel(host, val, QUA_CRT_PLL_EMMC4);
 
 	if (!host->is_a01_plus)
-		qua_crt_writel(host, 1, QUA_CRT_GROUP1_CK_SEL);
+		qua_crt_update_bits(host, QUA_CRT_GROUP1_CK_SEL,
+				    QUA_GROUP1_SCLK_SEL, QUA_GROUP1_SCLK_SEL);
 
 	val = qua_crt_readl(host, QUA_CRT_PLL_EMMC3);
 	val = (val & 0xffffU) | (pll_code << 16);
@@ -624,7 +705,8 @@ static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 	qua_crt_writel(host, val, QUA_CRT_PLL_EMMC4);
 
 	if (!host->is_a01_plus)
-		qua_crt_writel(host, 0, QUA_CRT_GROUP1_CK_SEL);
+		qua_crt_update_bits(host, QUA_CRT_GROUP1_CK_SEL,
+				    QUA_GROUP1_SCLK_SEL, 0);
 
 	/* RTD1295 A01+ ECO: toggle EMMC_DUMMY_SYS[30] whenever N/F changes. */
 	if (host->is_a01_plus) {
@@ -636,17 +718,29 @@ static int qua_set_pll(struct qua_rtkemmc *host, u32 pll_code)
 
 	ret = clk_prepare_enable(host->ciu_clk);
 	if (ret) {
-		dev_err(host->dev, "failed to re-enable ciu_clk after PLL switch: %d\n",
+		host->clk_fail_errs++;
+		host->pll_code = ~0U;
+		host->clock = ~0U;
+		host->req_clock = ~0U;
+		host->mmc->actual_clock = 0;
+		host->fault_flags |= QUA_FAULT_CLK_FAILED;
+		dev_err(host->dev,
+			"failed to re-enable ciu_clk after PLL switch: %d\n",
 			ret);
-		return ret;
+		goto out_unlock;
 	}
+	host->ciu_enabled = true;
 	qua_sb2_sync(host);
 
 	host->pll_code = pll_code;
 	host->pll_nom_hz = qua_pll_nom_rate(pll_code);
 	host->pll_calc_hz = qua_pll_calc_rate(pll_code);
 	host->clock = ~0U;
-	return 0;
+	host->req_clock = ~0U;
+
+out_unlock:
+	mutex_unlock(&host->state_lock);
+	return ret;
 }
 
 static void qua_read_response(struct qua_rtkemmc *host,
@@ -726,7 +820,8 @@ static int qua_build_descriptors(struct qua_rtkemmc *host, size_t length)
 	if (!count || count > QUA_DESC_COUNT)
 		return -EINVAL;
 
-	memset(host->descs, 0, QUA_DESC_ALLOC * sizeof(*host->descs));
+	/* Zero only the active descriptor entries plus the sentinel (P2-4). */
+	memset(host->descs, 0, (count + 1) * sizeof(*host->descs));
 	for (i = 0; i < count; i++) {
 		size_t bytes = min_t(size_t, remaining, QUA_DESC_BYTES);
 		u32 des0 = QUA_DES0_OWN | QUA_DES0_DIC | QUA_DES0_CH;
@@ -755,13 +850,44 @@ static int qua_build_descriptors(struct qua_rtkemmc *host, size_t length)
 	return 0;
 }
 
-static void qua_restart_idmac(struct qua_rtkemmc *host)
+/*
+ * Halt and reset the DW-MSHC IDMAC before overwriting bounce/descriptors.
+ * Leaves BMOD_DE cleared; caller enables IDMAC only after descriptors are
+ * published and DBADDR is written. On timeout, sets QUA_FAULT_DMA_STUCK so
+ * subsequent DMA transfers cannot reuse memory while DMA may still be active.
+ */
+static int qua_halt_reset_idmac(struct qua_rtkemmc *host)
 {
-	qua_ctrl_reset(host, QUA_CTRL_DMA_RESET);
+	int ret;
+
+	qua_writel(host, 0, QUA_BMOD);
+	ret = qua_ctrl_reset(host, QUA_CTRL_DMA_RESET);
+	if (ret) {
+		host->dma_errs++;
+		host->fault_flags |= QUA_FAULT_DMA_STUCK;
+		dev_err(host->dev,
+			"IDMAC DMA_RESET timeout (CTRL=%#x BMOD=%#x IDSTS=%#x)\n",
+			qua_readl(host, QUA_CTRL), qua_readl(host, QUA_BMOD),
+			qua_readl(host, QUA_IDSTS));
+		return ret;
+	}
+
 	qua_writel(host, QUA_BMOD_SWR, QUA_BMOD);
-	qua_wait_bits(host, QUA_BMOD, QUA_BMOD_SWR, 0, 100);
-	qua_writel(host, host->desc_dma, QUA_DBADDR);
-	qua_writel(host, QUA_BMOD_DE, QUA_BMOD);
+	ret = qua_wait_bits(host, QUA_BMOD, QUA_BMOD_SWR, 0, 100);
+	if (ret) {
+		host->dma_errs++;
+		host->fault_flags |= QUA_FAULT_DMA_STUCK;
+		qua_writel(host, 0, QUA_BMOD);
+		dev_err(host->dev,
+			"IDMAC BMOD_SWR timeout (CTRL=%#x BMOD=%#x IDSTS=%#x)\n",
+			qua_readl(host, QUA_CTRL), qua_readl(host, QUA_BMOD),
+			qua_readl(host, QUA_IDSTS));
+		return ret;
+	}
+
+	qua_writel(host, 0xffffffff, QUA_IDSTS);
+	host->dma_restarts++;
+	return 0;
 }
 
 /*
@@ -769,11 +895,11 @@ static void qua_restart_idmac(struct qua_rtkemmc *host)
  * directly from the DesignWare 64-bit FIFO using paired 32-bit RBUS reads
  * (low word at QUA_DATA, high word at QUA_DATA + 4).
  *
- * RTD1295 IDMAC does not support transfers shorter than 512 bytes and corrupts
- * its descriptor state if fed a 128-byte block.
+ * RTD1295 IDMAC targets 512-byte blocks; short CMD21 transfers use PIO so
+ * normal DMA descriptor chains stay strictly 512-byte aligned.
  */
 static int qua_read_fifo_pio(struct qua_rtkemmc *host, struct mmc_data *data,
-			     size_t bytes)
+			     size_t bytes, u32 *out_fifo_cnt)
 {
 	u32 buf[512 / 4];
 	unsigned int entries = bytes / 8;
@@ -793,6 +919,9 @@ static int qua_read_fifo_pio(struct qua_rtkemmc *host, struct mmc_data *data,
 		udelay(5);
 	} while (time_before(jiffies, timeout));
 
+	if (out_fifo_cnt)
+		*out_fifo_cnt = fifo_cnt;
+
 	if (fifo_cnt < entries)
 		return -EIO;
 
@@ -809,11 +938,12 @@ static int qua_read_fifo_pio(struct qua_rtkemmc *host, struct mmc_data *data,
 
 static int qua_wait_command(struct qua_rtkemmc *host, bool data,
 			    bool auto_stop, bool read, bool pio,
-			    size_t bytes, unsigned int timeout_ms,
-			    u32 *out_rint)
+			    size_t bytes, unsigned int xfer_timeout_ms,
+			    unsigned int busy_timeout_ms, bool wait_busy,
+			    u32 *out_rint, u32 *out_idsts)
 {
-	unsigned long timeout = jiffies + msecs_to_jiffies(timeout_ms);
-	u32 rint = 0, wrapper = 0, tcb = 0, tbb = 0;
+	unsigned long timeout = jiffies + msecs_to_jiffies(xfer_timeout_ms);
+	u32 rint = 0, idsts = 0, wrapper = 0, tcb = 0, tbb = 0;
 	bool dto = !data, acd = !auto_stop;
 	bool dma_done = !data || pio || !read;
 	bool complete = false;
@@ -841,6 +971,20 @@ static int qua_wait_command(struct qua_rtkemmc *host, bool data,
 					break;
 				}
 			} else {
+				/*
+				 * Check IDMAC Fatal Bus Error immediately;
+				 * ignore DU (BIT(4)) because our non-OWN
+				 * sentinel descriptor stops IDMAC with DU.
+				 */
+				idsts = qua_readl(host, QUA_IDSTS);
+				if (idsts & QUA_IDSTS_FBE) {
+					if (out_rint)
+						*out_rint = rint;
+					if (out_idsts)
+						*out_idsts = idsts;
+					host->dma_needs_restart = true;
+					return -EIO;
+				}
 				wrapper = qua_readl(host, QUA_WRAPPER_ISR);
 				/* Wrapper DMA_DONE is a read-side completion only. */
 				dma_done = !read || (wrapper & QUA_WRAPPER_DMA_DONE);
@@ -858,15 +1002,17 @@ static int qua_wait_command(struct qua_rtkemmc *host, bool data,
 
 	if (out_rint)
 		*out_rint = rint;
+	if (out_idsts)
+		*out_idsts = idsts;
 
 	if (!complete)
 		return -ETIMEDOUT;
 	if (qua_wait_bits(host, QUA_CMD, QUA_CMD_START, 0,
 			  host->tuning ? QUA_TUNING_TIMEOUT_MS : 1000))
 		return -ETIMEDOUT;
-	if (!host->tuning &&
+	if (!host->tuning && wait_busy &&
 	    qua_wait_bits(host, QUA_STATUS, QUA_STATUS_BUSY, 0,
-			  QUA_NORMAL_TIMEOUT_MS))
+			  busy_timeout_ms))
 		return -ETIMEDOUT;
 
 	if (data && !pio &&
@@ -874,6 +1020,44 @@ static int qua_wait_command(struct qua_rtkemmc *host, bool data,
 		return -EIO;
 
 	return 0;
+}
+
+static unsigned int qua_data_timeout_ms(const struct mmc_data *data,
+					bool is_tuning)
+{
+	unsigned int ms;
+
+	if (is_tuning) {
+		ms = data && data->timeout_ns ?
+		     (unsigned int)div_u64(data->timeout_ns, NSEC_PER_MSEC) :
+		     QUA_TUNING_TIMEOUT_MS;
+		return clamp_t(unsigned int, ms, QUA_TUNING_TIMEOUT_MS, 200);
+	}
+
+	if (!data || !data->timeout_ns)
+		return QUA_NORMAL_TIMEOUT_MS;
+
+	ms = (unsigned int)div_u64(data->timeout_ns, NSEC_PER_MSEC) + 1000;
+	return clamp_t(unsigned int, ms, QUA_NORMAL_TIMEOUT_MS,
+		       QUA_MAX_BUSY_TIMEOUT_MS);
+}
+
+static unsigned int qua_busy_timeout_ms(const struct mmc_command *cmd,
+					const struct mmc_data *data)
+{
+	unsigned int ms;
+
+	if (cmd->busy_timeout)
+		return clamp_t(unsigned int, cmd->busy_timeout, 1000,
+			       QUA_MAX_BUSY_TIMEOUT_MS);
+
+	if (data && (data->flags & MMC_DATA_WRITE) && data->timeout_ns) {
+		ms = (unsigned int)div_u64(data->timeout_ns, NSEC_PER_MSEC) + 1000;
+		return clamp_t(unsigned int, ms, QUA_NORMAL_TIMEOUT_MS,
+			       QUA_MAX_BUSY_TIMEOUT_MS);
+	}
+
+	return QUA_NORMAL_TIMEOUT_MS;
 }
 
 static int qua_issue_command(struct qua_rtkemmc *host,
@@ -886,33 +1070,63 @@ static int qua_issue_command(struct qua_rtkemmc *host,
 	bool auto_stop = data && data->stop && (!host->mrq || !host->mrq->sbc) &&
 			 (cmd->opcode == MMC_READ_MULTIPLE_BLOCK ||
 			  cmd->opcode == MMC_WRITE_MULTIPLE_BLOCK);
-	unsigned int timeout_ms = (host->tuning ||
-				   cmd->opcode == MMC_SEND_TUNING_BLOCK_HS200) ?
-				  QUA_TUNING_TIMEOUT_MS : QUA_NORMAL_TIMEOUT_MS;
-	u32 rint = 0;
+	bool is_tuning_cmd = host->tuning ||
+			     cmd->opcode == MMC_SEND_TUNING_BLOCK_HS200;
+	bool wait_busy = !is_tuning_cmd &&
+			 ((cmd->flags & MMC_RSP_BUSY) ||
+			  (data && (data->flags & MMC_DATA_WRITE)) ||
+			  auto_stop || is_stop ||
+			  cmd->opcode == MMC_STOP_TRANSMISSION);
+	unsigned int xfer_timeout_ms = qua_data_timeout_ms(data, is_tuning_cmd);
+	unsigned int busy_timeout_ms = qua_busy_timeout_ms(cmd, data);
+	u32 rint = 0, idsts = 0, fifo_cnt = 0;
 	int ret;
 
 	cmd->error = 0;
 	if (data) {
 		data->error = 0;
 		data->bytes_xfered = 0;
+	}
+
+	if (!host->biu_enabled || !host->ciu_enabled) {
+		host->fault_rejects++;
+		cmd->error = -EIO;
+		if (data)
+			data->error = -EIO;
+		return -EIO;
+	}
+
+	if (data) {
 		if (!bytes || bytes > QUA_BOUNCE_SIZE)
-			return data->error = -EINVAL;
+			return cmd->error = data->error = -EINVAL;
 
 		if (pio) {
 			if (!read || (bytes % 8) || bytes > 512)
-				return data->error = -EINVAL;
+				return cmd->error = data->error = -EINVAL;
 		} else {
 			if (bytes % 512)
-				return data->error = -EINVAL;
+				return cmd->error = data->error = -EINVAL;
+			if (host->fault_flags & QUA_FAULT_DMA_STUCK) {
+				host->fault_rejects++;
+				return cmd->error = data->error = -EIO;
+			}
+			/*
+			 * Halt/reset IDMAC BEFORE overwriting bounce/descs so
+			 * a stuck prior DMA can never collide with new buffers.
+			 */
+			if (host->dma_needs_restart) {
+				ret = qua_halt_reset_idmac(host);
+				if (ret)
+					return cmd->error = data->error = ret;
+			}
 			if (!read) {
 				if (sg_copy_to_buffer(data->sg, data->sg_len,
 						      host->bounce, bytes) != bytes)
-					return data->error = -EFAULT;
+					return cmd->error = data->error = -EFAULT;
 			}
 			ret = qua_build_descriptors(host, bytes);
 			if (ret)
-				return data->error = ret;
+				return cmd->error = data->error = ret;
 		}
 	}
 
@@ -922,16 +1136,33 @@ static int qua_issue_command(struct qua_rtkemmc *host,
 
 	if (data) {
 		if (pio) {
-			qua_ctrl_reset(host, QUA_CTRL_FIFO_RESET);
+			host->dma_needs_restart = true;
+			ret = qua_ctrl_reset(host, QUA_CTRL_FIFO_RESET);
+			if (ret) {
+				host->dma_errs++;
+				dev_err(host->dev,
+					"PIO FIFO reset timeout before CMD%u (CTRL=%#x STATUS=%#x)\n",
+					cmd->opcode, qua_readl(host, QUA_CTRL),
+					qua_readl(host, QUA_STATUS));
+				return cmd->error = data->error = ret;
+			}
 			qua_writel(host,
 				   qua_readl(host, QUA_CTRL) & ~QUA_CTRL_USE_IDMAC,
 				   QUA_CTRL);
+			/*
+			 * Match DW-MSHC HS200 read threshold to actual short
+			 * block size (128 B for 8-bit CMD21, 64 B for 4-bit).
+			 */
+			qua_writel(host, QUA_CARD_THR_VAL(data->blksz),
+				   QUA_CARD_THR_CTL);
 			qua_writel(host, data->blksz, QUA_BLKSIZ);
 			qua_writel(host, bytes, QUA_BYTCNT);
 		} else {
 			qua_writel(host, QUA_CTRL_USE_IDMAC | QUA_CTRL_INT_ENABLE,
 				   QUA_CTRL);
-			qua_restart_idmac(host);
+			qua_writel(host, 0xffffffff, QUA_IDSTS);
+			qua_writel(host, host->desc_dma, QUA_DBADDR);
+			qua_writel(host, QUA_BMOD_DE, QUA_BMOD);
 			qua_writel(host, data->blksz, QUA_BLKSIZ);
 			qua_writel(host, bytes, QUA_BYTCNT);
 		}
@@ -941,11 +1172,16 @@ static int qua_issue_command(struct qua_rtkemmc *host,
 	qua_writel(host, qua_command_flags(host, cmd, is_stop), QUA_CMD);
 
 	ret = qua_wait_command(host, !!data, auto_stop, read, pio, bytes,
-			       timeout_ms, &rint);
+			       xfer_timeout_ms, busy_timeout_ms, wait_busy,
+			       &rint, &idsts);
 	if (ret) {
-		if (pio)
+		if (pio) {
+			qua_writel(host, QUA_CARD_THR_512, QUA_CARD_THR_CTL);
 			qua_writel(host, QUA_CTRL_USE_IDMAC | QUA_CTRL_INT_ENABLE,
 				   QUA_CTRL);
+		} else if (data) {
+			host->dma_needs_restart = true;
+		}
 
 		if (!host->tuning) {
 			if (ret == -EILSEQ)
@@ -964,7 +1200,7 @@ static int qua_issue_command(struct qua_rtkemmc *host,
 				rint ? rint : qua_readl(host, QUA_RINTSTS),
 				qua_readl(host, QUA_WRAPPER_ISR),
 				qua_readl(host, QUA_STATUS),
-				qua_readl(host, QUA_IDSTS),
+				idsts ? idsts : qua_readl(host, QUA_IDSTS),
 				qua_readl(host, QUA_TBBCNT),
 				qua_readl(host, QUA_TCBCNT),
 				qua_readl(host, QUA_BYTCNT));
@@ -990,9 +1226,15 @@ static int qua_issue_command(struct qua_rtkemmc *host,
 	qua_read_response(host, cmd);
 	if (data) {
 		if (pio) {
-			ret = qua_read_fifo_pio(host, data, bytes);
+			ret = qua_read_fifo_pio(host, data, bytes, &fifo_cnt);
+			qua_writel(host, QUA_CARD_THR_512, QUA_CARD_THR_CTL);
 			qua_writel(host, QUA_CTRL_USE_IDMAC | QUA_CTRL_INT_ENABLE,
 				   QUA_CTRL);
+			dev_dbg(host->dev,
+				"CMD%u PIO %s: bytes=%zu blksz=%u RINTSTS=%#x fifo_cnt=%u tx=%u rx=%u ret=%d\n",
+				cmd->opcode, ret ? "err" : "ok", bytes,
+				data->blksz, rint, fifo_cnt,
+				host->tx_phase, host->rx_phase, ret);
 			if (ret) {
 				data->error = ret;
 				return ret;
@@ -1003,11 +1245,13 @@ static int qua_issue_command(struct qua_rtkemmc *host,
 				if (sg_copy_from_buffer(data->sg, data->sg_len,
 							host->bounce, bytes) != bytes) {
 					host->dma_errs++;
+					host->dma_needs_restart = true;
 					data->error = -EFAULT;
 					return data->error;
 				}
 			}
 			qua_writel(host, QUA_WRAPPER_DMA_DONE, QUA_WRAPPER_ISR);
+			host->dma_needs_restart = false;
 		}
 		data->bytes_xfered = bytes;
 		if (auto_stop && data->stop)
@@ -1017,16 +1261,39 @@ static int qua_issue_command(struct qua_rtkemmc *host,
 	return 0;
 }
 
-static void qua_hw_init(struct qua_rtkemmc *host)
+static int qua_hw_init(struct qua_rtkemmc *host)
 {
+	int ret;
+
+	if (!host->biu_enabled || !host->ciu_enabled)
+		return -EIO;
+
+	host->dma_needs_restart = true;
 	qua_writel(host, 0, QUA_DDR_REG);
 	qua_writel(host, 0, QUA_DQS_CTRL1);
 	if (host->native_clk) {
 		qua_writel(host, QUA_CKGEN_NORMAL, QUA_CKGEN_CTL);
 		qua_writel(host, 0, QUA_PAD_CTL); /* 1.8 V pad mode (tune3318 = 0) */
 	}
+	qua_writel(host, 0, QUA_BMOD);
+	ret = qua_ctrl_reset(host, QUA_CTRL_RESETS);
+	if (ret) {
+		host->dma_errs++;
+		host->fault_flags |= QUA_FAULT_DMA_STUCK;
+		dev_err(host->dev, "hw_init CTRL reset timeout (CTRL=%#x)\n",
+			qua_readl(host, QUA_CTRL));
+		return ret;
+	}
 	qua_writel(host, QUA_BMOD_DE | QUA_BMOD_SWR, QUA_BMOD);
-	qua_wait_bits(host, QUA_BMOD, QUA_BMOD_SWR, 0, 100);
+	ret = qua_wait_bits(host, QUA_BMOD, QUA_BMOD_SWR, 0, 100);
+	if (ret) {
+		host->dma_errs++;
+		host->fault_flags |= QUA_FAULT_DMA_STUCK;
+		qua_writel(host, 0, QUA_BMOD);
+		dev_err(host->dev, "hw_init BMOD_SWR timeout (BMOD=%#x)\n",
+			qua_readl(host, QUA_BMOD));
+		return ret;
+	}
 	qua_writel(host, QUA_CTRL_USE_IDMAC, QUA_CTRL);
 	qua_writel(host, 1, QUA_PWREN);
 	/* Poll RINTSTS directly; no unregistered GIC IRQ may be raised. */
@@ -1041,81 +1308,181 @@ static void qua_hw_init(struct qua_rtkemmc *host)
 	qua_writel(host, 0, QUA_IDINTEN);
 	qua_writel(host, 0xffffffff, QUA_IDSTS);
 	qua_writel(host, QUA_UHS_18V, QUA_UHSREG);
-	qua_writel(host, 0x02000001, QUA_CARD_THR_CTL);
+	qua_writel(host, QUA_CARD_THR_512, QUA_CARD_THR_CTL);
 	qua_prepare_irq_state(host);
 
+	host->fault_flags &= ~QUA_FAULT_DMA_STUCK;
 	/* Force next set_ios to reprogram CLKDIV/CLKENA/CTYPE. */
 	host->clock = ~0U;
+	host->req_clock = ~0U;
+	return 0;
 }
 
 /*
  * Full CRT soft-reset recovery modeled on 4.1.17 BSP host_card_stop():
- * saves eMMC pad/pinmux registers, toggles SYS_SOFT_RESET2[11] and clocks
- * (plus A01+ SYS_DUMMY[1] and EMMC_DUMMY_SYS[30] ECO), restores pad state,
- * and reinitializes the DW-MSHC core.
+ * saves only eMMC-owned pad/pinmux registers (leaving SD-owned MUXPAD1 /
+ * PFUNC_CR untouched), toggles RTD1295_RSTN_EMMC through the shared &reset2
+ * provider (never raw SYS_SOFT_RESET2 RMW, which would race with PCIe/USB),
+ * gates/ungates clocks (plus A01+ SYS_DUMMY[1] and EMMC_DUMMY_SYS[30] ECO),
+ * restores eMMC pad state, and reinitializes the DW-MSHC core.
  */
-static void qua_crt_reset(struct qua_rtkemmc *host)
+static int qua_crt_reset(struct qua_rtkemmc *host)
 {
-	u32 muxpad0, pfunc_nf1, pdrive1, pdrive2, pdrive3, pdrive4, ckgen;
+	u32 muxpad0 = 0, pfunc_nf1 = 0, pdrive1 = 0, pdrive2 = 0;
+	u32 pdrive3 = 0, pdrive4 = 0, ckgen = 0;
+	bool regs_saved = false;
 	u32 reg;
+	int ret, biu_ret, ciu_ret;
+
+	mutex_lock(&host->state_lock);
 
 	host->crt_resets++;
+	host->dma_needs_restart = true;
 	dev_warn(host->dev, "performing CRT eMMC controller reset (#%lu)\n",
 		 host->crt_resets);
 
-	muxpad0 = qua_readl(host, QUA_MUXPAD0);
-	pfunc_nf1 = qua_readl(host, QUA_PFUNC_NF1);
-	pdrive1 = qua_readl(host, QUA_PDRIVE_NF1);
-	pdrive2 = qua_readl(host, QUA_PDRIVE_NF2);
-	pdrive3 = qua_readl(host, QUA_PDRIVE_NF3);
-	pdrive4 = qua_readl(host, QUA_PDRIVE_NF4);
-	ckgen = qua_readl(host, QUA_CKGEN_CTL);
-
-	reg = qua_crt_readl(host, QUA_CRT_SOFT_RESET2);
-	qua_crt_writel(host, reg & ~QUA_RSTN_EMMC, QUA_CRT_SOFT_RESET2);
-
-	clk_disable_unprepare(host->biu_clk);
-	clk_disable_unprepare(host->ciu_clk);
-
-	if (host->is_a01_plus) {
-		reg = qua_crt_readl(host, QUA_CRT_SYS_DUMMY);
-		qua_crt_writel(host, reg & ~QUA_SYS_DUMMY_MAIN2,
-			       QUA_CRT_SYS_DUMMY);
+	if (!host->rstc) {
+		dev_warn(host->dev,
+			 "no shared reset_control bound; skipping CRT toggle to avoid SYS_SOFT_RESET2 race\n");
+		ret = qua_hw_init(host);
+		if (ret)
+			host->fault_flags |= QUA_FAULT_CRT_FAILED;
+		else
+			host->fault_flags &= ~QUA_FAULT_CRT_FAILED;
+		goto out_unlock;
 	}
+
+	if (host->biu_enabled) {
+		muxpad0 = qua_readl(host, QUA_MUXPAD0);
+		pfunc_nf1 = qua_readl(host, QUA_PFUNC_NF1);
+		pdrive1 = qua_readl(host, QUA_PDRIVE_NF1);
+		pdrive2 = qua_readl(host, QUA_PDRIVE_NF2);
+		pdrive3 = qua_readl(host, QUA_PDRIVE_NF3);
+		pdrive4 = qua_readl(host, QUA_PDRIVE_NF4);
+		ckgen = qua_readl(host, QUA_CKGEN_CTL);
+		regs_saved = true;
+	}
+
+	qua_sb2_sync(host);
+	ret = reset_control_assert(host->rstc);
+	if (ret) {
+		host->fault_flags |= QUA_FAULT_CRT_FAILED;
+		dev_err(host->dev, "reset_control_assert failed: %d\n", ret);
+		goto out_unlock;
+	}
+	qua_sb2_sync(host);
+
+	if (host->biu_enabled) {
+		clk_disable_unprepare(host->biu_clk);
+		host->biu_enabled = false;
+	}
+	if (host->ciu_enabled) {
+		clk_disable_unprepare(host->ciu_clk);
+		host->ciu_enabled = false;
+	}
+
+	if (host->is_a01_plus)
+		qua_crt_update_bits(host, QUA_CRT_SYS_DUMMY,
+				    QUA_SYS_DUMMY_MAIN2, 0);
 
 	udelay(50);
 
-	reg = qua_crt_readl(host, QUA_CRT_SOFT_RESET2);
-	qua_crt_writel(host, reg | QUA_RSTN_EMMC, QUA_CRT_SOFT_RESET2);
+	ret = reset_control_deassert(host->rstc);
+	qua_sb2_sync(host);
 
-	if (clk_prepare_enable(host->biu_clk))
-		dev_err(host->dev, "biu_clk enable failed during CRT reset\n");
-	if (clk_prepare_enable(host->ciu_clk))
-		dev_err(host->dev, "ciu_clk enable failed during CRT reset\n");
+	biu_ret = clk_prepare_enable(host->biu_clk);
+	if (!biu_ret)
+		host->biu_enabled = true;
+	else
+		dev_err(host->dev,
+			"biu_clk enable failed during CRT reset: %d\n", biu_ret);
+
+	ciu_ret = clk_prepare_enable(host->ciu_clk);
+	if (!ciu_ret)
+		host->ciu_enabled = true;
+	else
+		dev_err(host->dev,
+			"ciu_clk enable failed during CRT reset: %d\n", ciu_ret);
+
+	if (ret || biu_ret || ciu_ret) {
+		host->clk_fail_errs++;
+		host->clock = ~0U;
+		host->req_clock = ~0U;
+		host->mmc->actual_clock = 0;
+		host->fault_flags |= QUA_FAULT_CRT_FAILED | QUA_FAULT_CLK_FAILED;
+		if (!ret)
+			ret = biu_ret ? biu_ret : ciu_ret;
+		goto out_unlock;
+	}
 
 	if (host->is_a01_plus) {
-		reg = qua_crt_readl(host, QUA_CRT_SYS_DUMMY);
-		qua_crt_writel(host, reg | QUA_SYS_DUMMY_MAIN2,
-			       QUA_CRT_SYS_DUMMY);
+		qua_crt_update_bits(host, QUA_CRT_SYS_DUMMY,
+				    QUA_SYS_DUMMY_MAIN2, QUA_SYS_DUMMY_MAIN2);
 
 		reg = qua_readl(host, QUA_DUMMY_SYS) ^ QUA_DUMMY_PLL_TOGGLE;
 		qua_writel(host, reg, QUA_DUMMY_SYS);
 		udelay(200);
 	}
 
-	qua_writel(host, muxpad0, QUA_MUXPAD0);
-	qua_writel(host, pfunc_nf1, QUA_PFUNC_NF1);
-	qua_writel(host, pdrive1, QUA_PDRIVE_NF1);
-	qua_writel(host, pdrive2, QUA_PDRIVE_NF2);
-	qua_writel(host, pdrive3, QUA_PDRIVE_NF3);
-	qua_writel(host, pdrive4, QUA_PDRIVE_NF4);
-	qua_writel(host, ckgen, QUA_CKGEN_CTL);
+	if (regs_saved) {
+		qua_writel(host, muxpad0, QUA_MUXPAD0);
+		qua_writel(host, pfunc_nf1, QUA_PFUNC_NF1);
+		qua_writel(host, pdrive1, QUA_PDRIVE_NF1);
+		qua_writel(host, pdrive2, QUA_PDRIVE_NF2);
+		qua_writel(host, pdrive3, QUA_PDRIVE_NF3);
+		qua_writel(host, pdrive4, QUA_PDRIVE_NF4);
+		qua_writel(host, ckgen, QUA_CKGEN_CTL);
+	}
 
-	qua_hw_init(host);
+	ret = qua_hw_init(host);
 	host->drv_valid = false;
+	if (ret)
+		host->fault_flags |= QUA_FAULT_CRT_FAILED;
+	else
+		host->fault_flags &= ~(QUA_FAULT_CRT_FAILED | QUA_FAULT_DMA_STUCK);
+
+out_unlock:
+	mutex_unlock(&host->state_lock);
+	return ret;
 }
 
 static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios);
+
+/*
+ * Fault isolation gate (P0-1, P0-2, P1-1): refuse normal data/write I/O when
+ * clocks are faulted, DMA reset failed, or runtime HS200 retuning failed with
+ * unverified phases, while permitting recovery/reset/tuning commands.
+ */
+static bool qua_request_allowed_in_fault(struct qua_rtkemmc *host,
+					 struct mmc_request *mrq)
+{
+	u32 opcode = mrq->cmd->opcode;
+
+	if (!host->fault_flags)
+		return true;
+
+	if (!host->biu_enabled || !host->ciu_enabled ||
+	    (host->fault_flags & (QUA_FAULT_CRT_FAILED | QUA_FAULT_CLK_FAILED)))
+		return false;
+
+	if ((host->fault_flags & QUA_FAULT_DMA_STUCK) && mrq->data)
+		return false;
+
+	if (host->fault_flags & QUA_FAULT_TUNING_LOST) {
+		if (host->tuning &&
+		    (opcode == MMC_SEND_TUNING_BLOCK_HS200 ||
+		     opcode == MMC_STOP_TRANSMISSION))
+			return true;
+		if (!mrq->data && !mrq->sbc &&
+		    (opcode == MMC_GO_IDLE_STATE ||
+		     opcode == MMC_STOP_TRANSMISSION ||
+		     opcode == MMC_SEND_STATUS))
+			return true;
+		return false;
+	}
+
+	return true;
+}
 
 static void qua_request_work(struct work_struct *work)
 {
@@ -1124,26 +1491,58 @@ static void qua_request_work(struct work_struct *work)
 	struct mmc_request *mrq = host->mrq;
 	int ret = 0;
 
+	if (!qua_request_allowed_in_fault(host, mrq)) {
+		host->fault_rejects++;
+		dev_err_ratelimited(host->dev,
+				    "rejecting CMD%u (data=%d) due to host fault_flags=%#x\n",
+				    mrq->cmd->opcode, !!mrq->data,
+				    host->fault_flags);
+		if (mrq->sbc)
+			mrq->sbc->error = -EIO;
+		mrq->cmd->error = -EIO;
+		if (mrq->data)
+			mrq->data->error = -EIO;
+		if (mrq->stop)
+			mrq->stop->error = -EIO;
+		goto done;
+	}
+
 	if (mrq->sbc)
 		ret = qua_issue_command(host, mrq->sbc, false);
 	if (!ret)
 		ret = qua_issue_command(host, mrq->cmd, false);
 
 	if (mrq->stop) {
-		bool auto_stopped = !mrq->sbc && mrq->data &&
+		bool bounded_sbc = !!mrq->sbc;
+		bool auto_stopped = !bounded_sbc && mrq->data &&
 				    (mrq->cmd->opcode == MMC_READ_MULTIPLE_BLOCK ||
 				     mrq->cmd->opcode == MMC_WRITE_MULTIPLE_BLOCK);
-		if (!ret && auto_stopped) {
+		/*
+		 * Successful CMD23-bounded transfers (mrq->sbc) must not send
+		 * an extra CMD12; stop is only sent on error (Linux block.c).
+		 */
+		if (!ret && (auto_stopped || bounded_sbc)) {
 			mrq->stop->error = 0;
 		} else if (ret && !host->tuning) {
-			/* Recover controller then issue explicit CMD12 stop. */
-			if (qua_soft_reset(host))
-				qua_crt_reset(host);
-			qua_set_ios(host->mmc, &host->mmc->ios);
-			if (host->hs200_tuned)
-				qua_set_phase(host, host->tx_phase, host->rx_phase);
-			qua_issue_command(host, mrq->stop, true);
-		} else if (!auto_stopped) {
+			int rret = qua_soft_reset(host);
+
+			if (rret)
+				rret = qua_crt_reset(host);
+			if (!rret) {
+				qua_set_ios(host->mmc, &host->mmc->ios);
+				if (host->hs200_tuned &&
+				    !(host->fault_flags & QUA_FAULT_CLK_FAILED))
+					qua_set_phase(host, host->tx_phase,
+						      host->rx_phase);
+				if (!(host->fault_flags &
+				      (QUA_FAULT_CLK_FAILED | QUA_FAULT_CRT_FAILED)))
+					qua_issue_command(host, mrq->stop, true);
+				else
+					mrq->stop->error = -EIO;
+			} else {
+				mrq->stop->error = rret;
+			}
+		} else if (!auto_stopped && !bounded_sbc) {
 			qua_issue_command(host, mrq->stop, true);
 		} else {
 			mrq->stop->error = ret;
@@ -1157,16 +1556,20 @@ static void qua_request_work(struct work_struct *work)
 				"request CMD%u failed (%d), resetting host\n",
 				mrq->cmd->opcode, ret);
 			if (qua_soft_reset(host) ||
-			    (qua_readl(host, QUA_STATUS) & QUA_STATUS_BUSY)) {
-				qua_crt_reset(host);
-				qua_set_ios(host->mmc, &host->mmc->ios);
-				if (host->hs200_tuned)
-					qua_set_phase(host, host->tx_phase,
-						      host->rx_phase);
+			    (host->biu_enabled &&
+			     (qua_readl(host, QUA_STATUS) & QUA_STATUS_BUSY))) {
+				if (!qua_crt_reset(host)) {
+					qua_set_ios(host->mmc, &host->mmc->ios);
+					if (host->hs200_tuned &&
+					    !(host->fault_flags & QUA_FAULT_CLK_FAILED))
+						qua_set_phase(host, host->tx_phase,
+							      host->rx_phase);
+				}
 			}
 		}
 	}
 
+done:
 	host->mrq = NULL;
 	mmc_request_done(host->mmc, mrq);
 }
@@ -1192,15 +1595,31 @@ static int qua_update_clock(struct qua_rtkemmc *host, unsigned int clock,
 	u32 div, clkena, readback = ~0U;
 	int attempt, ret;
 
-	host->req_clock = clock;
+	if (!host->biu_enabled || !host->ciu_enabled) {
+		host->clk_fail_errs++;
+		host->clock = ~0U;
+		host->req_clock = ~0U;
+		host->mmc->actual_clock = 0;
+		host->fault_flags |= QUA_FAULT_CLK_FAILED;
+		return -EIO;
+	}
 
 	if (!clock) {
 		qua_writel(host, 0, QUA_CLKENA);
 		ret = qua_update_clk_cmd(host, false);
+		if (ret) {
+			host->clock = ~0U;
+			host->req_clock = ~0U;
+			host->mmc->actual_clock = 0;
+			host->fault_flags |= QUA_FAULT_CLK_FAILED;
+			return ret;
+		}
+		host->req_clock = 0;
 		host->clock = 0;
 		host->clkdiv = 0;
 		host->mmc->actual_clock = 0;
-		return ret;
+		host->fault_flags &= ~QUA_FAULT_CLK_FAILED;
+		return 0;
 	}
 
 	/*
@@ -1213,8 +1632,10 @@ static int qua_update_clock(struct qua_rtkemmc *host, unsigned int clock,
 		base_hz = clk_get_rate(host->ciu_clk);
 		if (!base_hz) {
 			qua_writel(host, 0, QUA_CLKENA);
-			host->clock = 0;
+			host->clock = ~0U;
+			host->req_clock = ~0U;
 			host->mmc->actual_clock = 0;
+			host->fault_flags |= QUA_FAULT_CLK_FAILED;
 			return -EINVAL;
 		}
 		div = DIV_ROUND_UP(base_hz, 2 * clock);
@@ -1276,10 +1697,13 @@ static int qua_update_clock(struct qua_rtkemmc *host, unsigned int clock,
 		if (ret)
 			goto retry_reset;
 
+		/* Publish updated clock state only after hardware succeeded. */
+		host->req_clock = clock;
 		host->clkdiv = div;
 		host->clock = div ? (unsigned int)(base_hz / (2 * div)) :
 				    (unsigned int)base_hz;
 		host->mmc->actual_clock = host->clock;
+		host->fault_flags &= ~QUA_FAULT_CLK_FAILED;
 		return 0;
 
 retry_reset:
@@ -1287,10 +1711,15 @@ retry_reset:
 			dev_warn(host->dev,
 				 "clock switch to %u Hz (div=%u) failed, soft-resetting\n",
 				 clock, div);
-			qua_soft_reset(host);
+			if (qua_soft_reset(host))
+				break;
 		}
 	}
 
+	host->clock = ~0U;
+	host->req_clock = ~0U;
+	host->mmc->actual_clock = 0;
+	host->fault_flags |= QUA_FAULT_CLK_FAILED;
 	return ret;
 }
 
@@ -1359,17 +1788,34 @@ static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 	struct qua_rtkemmc *host = mmc_priv(mmc);
 	const struct qua_pad_drive *target_drv;
 	u32 target_pll;
+	int ret = 0;
 
 	host->timing = ios->timing;
 	host->bus_width = ios->bus_width;
 	host->signal_voltage = ios->signal_voltage;
 
+	/*
+	 * Leaving HS200 (power-off or transition back to Legacy/High Speed)
+	 * exits any failed HS200 operating point so low-speed re-init can run.
+	 */
+	if (ios->power_mode == MMC_POWER_OFF ||
+	    ios->timing != MMC_TIMING_MMC_HS200)
+		host->fault_flags &= ~QUA_FAULT_TUNING_LOST;
+
+	if (!host->biu_enabled || !host->ciu_enabled) {
+		host->clock = ~0U;
+		host->req_clock = ~0U;
+		mmc->actual_clock = 0;
+		host->fault_flags |= QUA_FAULT_CLK_FAILED;
+		return;
+	}
+
 	if (!host->native_clk) {
 		/*
-		 * Pre-HS200 path (default DTB): identical register footprint
-		 * to the previously validated driver -- PWREN, CTYPE and the
-		 * DW-MSHC divider only. PLL, phases and pads stay as the
-		 * bootloader left them.
+		 * Pre-HS200 path (default DTB / hs200=0): identical register
+		 * footprint to the previously validated driver -- PWREN, CTYPE
+		 * and the DW-MSHC divider only. PLL, phases and pads stay as
+		 * the bootloader left them.
 		 */
 		qua_writel(host, ios->power_mode == MMC_POWER_OFF ? 0 : 1,
 			   QUA_PWREN);
@@ -1379,8 +1825,8 @@ static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 			return;
 		}
 		if (ios->clock != host->req_clock || host->clock == ~0U)
-			qua_update_clock(host, ios->clock, ios->timing);
-		if (ios->clock)
+			ret = qua_update_clock(host, ios->clock, ios->timing);
+		if (!ret && ios->clock)
 			qua_log_ios(host, ios);
 		return;
 	}
@@ -1427,13 +1873,26 @@ static void qua_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 			if (host->tx_phase || host->rx_phase)
 				qua_set_phase(host, 0, 0);
 		}
-		qua_set_pll(host, target_pll);
+		ret = qua_set_pll(host, target_pll);
+		if (ret) {
+			dev_err(host->dev,
+				"set_ios: PLL switch to %#x failed (%d); isolating I/O\n",
+				target_pll, ret);
+			return;
+		}
 	}
 
 	qua_set_pad_driving(host, target_drv);
 
-	if (ios->clock != host->req_clock || host->clock == ~0U)
-		qua_update_clock(host, ios->clock, ios->timing);
+	if (ios->clock != host->req_clock || host->clock == ~0U) {
+		ret = qua_update_clock(host, ios->clock, ios->timing);
+		if (ret) {
+			dev_err(host->dev,
+				"set_ios: clock update to %u Hz failed (%d); isolating I/O\n",
+				ios->clock, ret);
+			return;
+		}
+	}
 
 	if (ios->clock)
 		qua_log_ios(host, ios);
@@ -1469,6 +1928,9 @@ static int qua_start_signal_voltage_switch(struct mmc_host *mmc,
 			return ret;
 		}
 	}
+
+	if (!host->biu_enabled)
+		return -EIO;
 
 	qua_writel(host, 0, QUA_PAD_CTL); /* tune3318 = 0 -> 1.8 V pads */
 	qua_writel(host, QUA_UHS_18V, QUA_UHSREG);
@@ -1529,9 +1991,13 @@ static int qua_find_best_phase(u32 window, u8 *out_start, u8 *out_len)
  * cmd_only: pass if the CMD21 command/response phase is clean (the BSP uses
  * CMD13 for this stage); otherwise require the full 128-byte pattern match.
  * If @only is non-zero, phases outside that mask are skipped.
+ *
+ * Uses an unexecuted sentinel (-ENODATA) for cmd_err so early Core failures
+ * (e.g. -ENOMEM / -EINVAL before mmc_send_tuning writes *cmd_error) are
+ * propagated as errors instead of falsely marking taps as passing (P3-1).
  */
-static u32 qua_sweep_tx(struct mmc_host *mmc, u32 opcode, int rx,
-			bool cmd_only, u32 only)
+static int qua_sweep_tx(struct mmc_host *mmc, u32 opcode, int rx,
+			bool cmd_only, u32 only, u32 *out_win)
 {
 	struct qua_rtkemmc *host = mmc_priv(mmc);
 	u32 win = 0;
@@ -1542,28 +2008,40 @@ static u32 qua_sweep_tx(struct mmc_host *mmc, u32 opcode, int rx,
 		if (only && !(only & BIT(i)))
 			continue;
 		qua_set_phase(host, i, -1);
-		cmd_err = 0;
+		cmd_err = -ENODATA;
 		err = mmc_send_tuning(mmc, opcode, &cmd_err);
-		if (cmd_only ? !cmd_err : !err)
+		if (err == -ENOMEM || err == -EINVAL ||
+		    (err && cmd_err == -ENODATA)) {
+			*out_win = win;
+			return err;
+		}
+		if (cmd_only ? (cmd_err == 0) : !err)
 			win |= BIT(i);
 	}
-	return win;
+	*out_win = win;
+	return 0;
 }
 
 /* Sweep RX (VP1) over all 32 phases with TX fixed; full pattern match. */
-static u32 qua_sweep_rx(struct mmc_host *mmc, u32 opcode, int tx)
+static int qua_sweep_rx(struct mmc_host *mmc, u32 opcode, int tx, u32 *out_win)
 {
 	struct qua_rtkemmc *host = mmc_priv(mmc);
 	u32 win = 0;
-	int i;
+	int i, err;
 
 	qua_set_phase(host, tx, -1);
 	for (i = 0; i < QUA_NR_PHASES; i++) {
 		qua_set_phase(host, -1, i);
-		if (!mmc_send_tuning(mmc, opcode, NULL))
+		err = mmc_send_tuning(mmc, opcode, NULL);
+		if (err == -ENOMEM || err == -EINVAL) {
+			*out_win = win;
+			return err;
+		}
+		if (!err)
 			win |= BIT(i);
 	}
-	return win;
+	*out_win = win;
+	return 0;
 }
 
 static int qua_verify_phases(struct mmc_host *mmc, u32 opcode, int tx, int rx,
@@ -1589,10 +2067,11 @@ static int qua_verify_phases(struct mmc_host *mmc, u32 opcode, int tx, int rx,
  *   - a switch of 1 sweeps that phase over 0..31;
  *   - the TX sweep keeps the current (inherited) RX phase, as the BSP does.
  * Extensions over the BSP (all using standard CMD21 instead of CMD13/CMD18):
- *   - <0 0> is verified with CMD21 and falls back to a full sweep on failure;
+ *   - <0 0> is verified with 3x CMD21 and falls back to a full sweep on failure;
  *   - if the TX sweep finds nothing at the inherited RX, a coarse 2-D search
  *     (RX step 4) picks a usable RX first;
- *   - TX is refined with the full pattern at the chosen RX;
+ *   - TX is refined with the full pattern at the chosen RX; if TX moves, RX
+ *     is re-swept at the final TX so reported rx_win matches final TX (P2-2);
  *   - the final pair must pass 3 consecutive CMD21 reads.
  */
 static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
@@ -1601,11 +2080,13 @@ static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
 	struct qua_rtkemmc *host = mmc_priv(mmc);
 	bool tx_tune = force_sweep || host->dt_tx_tuning;
 	bool rx_tune = force_sweep || host->dt_rx_tuning;
+	unsigned int min_win = clamp_t(unsigned int, qua_min_tuning_window,
+				       1, QUA_NR_PHASES);
 	u32 tx_win = 0, rx_win = 0, tx2_win = 0;
 	u8 tx_start = 0, tx_len = 0, rx_start = 0, rx_len = 0;
 	u8 st, len, best_len = 0;
-	int best_tx = start_tx, best_rx = start_rx, best;
-	int rx, err;
+	int best_tx = start_tx, best_rx = start_rx, best, prev_tx;
+	int rx, err = -EIO;
 
 	if (!tx_tune && !rx_tune) {
 		err = qua_verify_phases(mmc, opcode, start_tx, start_rx, 3);
@@ -1617,10 +2098,12 @@ static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
 			host->last_tx_len = 0;
 			host->last_rx_start = start_rx;
 			host->last_rx_len = 0;
+			host->last_rx_win_tx = start_tx;
+			host->last_tuning_inherited = true;
 			dev_info(host->dev,
 				 "HS200 inherited phases TX=%d RX=%d verified (phase_tuning=<0 0>)\n",
 				 start_tx, start_rx);
-			goto done;
+			return 0;
 		}
 		dev_warn(host->dev,
 			 "HS200 inherited phases TX=%d RX=%d failed (%d), running full sweep\n",
@@ -1631,12 +2114,17 @@ static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
 
 	/* Stage 1: TX sweep at the inherited/current RX phase. */
 	if (tx_tune) {
-		tx_win = qua_sweep_tx(mmc, opcode, start_rx, true, 0);
+		err = qua_sweep_tx(mmc, opcode, start_rx, true, 0, &tx_win);
+		if (err)
+			goto fail;
 		if (!tx_win && rx_tune) {
 			/* Coarse 2-D fallback: find an RX that lets CMD through. */
 			for (rx = 0; rx < QUA_NR_PHASES; rx += 4) {
-				u32 w = qua_sweep_tx(mmc, opcode, rx, true, 0);
+				u32 w = 0;
 
+				err = qua_sweep_tx(mmc, opcode, rx, true, 0, &w);
+				if (err)
+					goto fail;
 				if (qua_find_best_phase(w, &st, &len) >= 0 &&
 				    len > best_len) {
 					best_len = len;
@@ -1650,32 +2138,66 @@ static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
 					 start_rx, tx_win);
 		}
 		best_tx = qua_find_best_phase(tx_win, &tx_start, &tx_len);
-		if (best_tx < 0)
+		if (best_tx < 0) {
+			err = -EIO;
 			goto fail;
+		}
 	}
 
 	/* Stage 2: RX sweep (full CMD21 128-byte pattern match). */
 	if (rx_tune) {
-		rx_win = qua_sweep_rx(mmc, opcode, best_tx);
-		best_rx = qua_find_best_phase(rx_win, &rx_start, &rx_len);
-		if (best_rx < 0)
+		err = qua_sweep_rx(mmc, opcode, best_tx, &rx_win);
+		if (err)
 			goto fail;
+		best_rx = qua_find_best_phase(rx_win, &rx_start, &rx_len);
+		if (best_rx < 0) {
+			err = -EIO;
+			goto fail;
+		}
 	} else {
 		best_rx = start_rx;
 	}
 
-	/* Stage 3: TX refinement over stage-1 passes with the final RX. */
+	/*
+	 * Stage 3: TX refinement over stage-1 passes with the chosen RX.
+	 * Reject empty tx2_win; if final TX changes, re-sweep RX at final TX
+	 * so the chosen RX and reported rx_win match the final TX (P2-2).
+	 */
 	if (tx_tune) {
-		tx2_win = qua_sweep_tx(mmc, opcode, best_rx, false, tx_win);
+		prev_tx = best_tx;
+		err = qua_sweep_tx(mmc, opcode, best_rx, false, tx_win, &tx2_win);
+		if (err)
+			goto fail;
 		best = qua_find_best_phase(tx2_win, &st, &len);
-		if (best >= 0) {
-			best_tx = best;
-			tx_start = st;
-			tx_len = len;
+		if (best < 0) {
+			err = -EIO;
+			goto fail;
+		}
+		best_tx = best;
+		tx_start = st;
+		tx_len = len;
+
+		if (rx_tune && best_tx != prev_tx) {
+			err = qua_sweep_rx(mmc, opcode, best_tx, &rx_win);
+			if (err)
+				goto fail;
+			best_rx = qua_find_best_phase(rx_win, &rx_start, &rx_len);
+			if (best_rx < 0) {
+				err = -EIO;
+				goto fail;
+			}
 		}
 	}
 
-	/* Stage 4: final verification. */
+	if ((tx_tune && tx_len < min_win) || (rx_tune && rx_len < min_win)) {
+		dev_err(host->dev,
+			"HS200 tuning window below min_tuning_window=%u: tx_len=%u rx_len=%u\n",
+			min_win, tx_len, rx_len);
+		err = -EIO;
+		goto fail;
+	}
+
+	/* Stage 4: final verification at (best_tx, best_rx). */
 	err = qua_verify_phases(mmc, opcode, best_tx, best_rx, 3);
 	if (err)
 		goto fail;
@@ -1687,12 +2209,14 @@ static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
 	host->last_tx_len = tx_len;
 	host->last_rx_start = rx_start;
 	host->last_rx_len = rx_len;
+	host->last_rx_win_tx = best_tx;
+	host->last_tuning_inherited = false;
 
 	dev_info(host->dev,
-		 "HS200 tuning OK: TX %s win=%#010x ref=%#010x (start=%u len=%u -> %d), RX %s win=%#010x (start=%u len=%u -> %d), PLL1=%#08x PLL3=%#08x CKGEN=%#08x CLKDIV=%#x\n",
+		 "HS200 tuning OK: TX %s win=%#010x ref=%#010x (start=%u len=%u -> %d), RX %s@TX=%d win=%#010x (start=%u len=%u -> %d), PLL1=%#08x PLL3=%#08x CKGEN=%#08x CLKDIV=%#x\n",
 		 tx_tune ? "swept" : "inherited", tx_win, tx2_win,
 		 tx_start, tx_len, best_tx,
-		 rx_tune ? "swept" : "inherited", rx_win,
+		 rx_tune ? "swept" : "inherited", best_tx, rx_win,
 		 rx_start, rx_len, best_rx,
 		 qua_crt_readl(host, QUA_CRT_PLL_EMMC1),
 		 qua_crt_readl(host, QUA_CRT_PLL_EMMC3),
@@ -1702,31 +2226,40 @@ static int qua_tuning_search(struct mmc_host *mmc, u32 opcode, int start_tx,
 		dev_warn(host->dev,
 			 "HS200 tuning narrow eye warning: tx_len=%u rx_len=%u\n",
 			 tx_len, rx_len);
-done:
 	return 0;
 
 fail:
 	host->last_tx_win = tx_win;
 	host->last_tx2_win = tx2_win;
 	host->last_rx_win = rx_win;
+	host->last_tx_start = tx_start;
+	host->last_tx_len = tx_len;
+	host->last_rx_start = rx_start;
+	host->last_rx_len = rx_len;
+	host->last_rx_win_tx = best_tx >= 0 ? best_tx : 0;
+	host->last_tuning_inherited = false;
 	dev_err(host->dev,
-		"HS200 tuning failed: TX win=%#010x ref=%#010x RX win=%#010x PLL1=%#08x PLL3=%#08x CKGEN=%#08x\n",
-		tx_win, tx2_win, rx_win,
+		"HS200 tuning failed (err=%d): TX win=%#010x ref=%#010x RX win=%#010x PLL1=%#08x PLL3=%#08x CKGEN=%#08x\n",
+		err, tx_win, tx2_win, rx_win,
 		qua_crt_readl(host, QUA_CRT_PLL_EMMC1),
 		qua_crt_readl(host, QUA_CRT_PLL_EMMC3),
 		qua_readl(host, QUA_CKGEN_CTL));
-	return -EIO;
+	return err ? err : -EIO;
 }
 
 /* Program 200 MHz PLL, HS200 pad drive and bypass divider. */
-static void qua_enter_hs200_clock(struct qua_rtkemmc *host)
+static int qua_enter_hs200_clock(struct qua_rtkemmc *host)
 {
 	struct mmc_host *mmc = host->mmc;
+	unsigned int target_clk = mmc->ios.clock ? mmc->ios.clock :
+				  min(mmc->f_max, QUA_PLL_NOM_200M);
+	int ret;
 
-	qua_set_pll(host, QUA_PLL_CODE_200M);
+	ret = qua_set_pll(host, QUA_PLL_CODE_200M);
+	if (ret)
+		return ret;
 	qua_set_pad_driving(host, qua_drv_s2(host));
-	qua_update_clock(host, mmc->ios.clock ? mmc->ios.clock : QUA_PLL_NOM_200M,
-			 MMC_TIMING_MMC_HS200);
+	return qua_update_clock(host, target_clk, MMC_TIMING_MMC_HS200);
 }
 
 /*
@@ -1735,13 +2268,16 @@ static void qua_enter_hs200_clock(struct qua_rtkemmc *host)
  * qua_tuning_search() for the phase search itself.
  *
  * Recovery:
+ *   - clock/PLL failure aborts immediately before issuing CMD21 (P1-1);
  *   - after any failed search, CMD12 is sent via mmc_send_abort_tuning();
- *   - re-tune failure: previous phases are restored and kept if they still
- *     pass CMD21 verification;
+ *   - re-tune failure: previous phases are restored and kept ONLY if they
+ *     still pass 3x CMD21 verification; otherwise QUA_FAULT_TUNING_LOST
+ *     isolates normal I/O, HS200 is disabled (25 MHz SDR fallback), and
+ *     mmc_retune_needed() is re-armed (P0-2, P1-2);
  *   - re-initialisation (mmc_hw_reset/resume, card already bound): one more
  *     search after a full CRT controller reset;
- *   - initial bring-up failure: HS200 is dropped so the MMC core's retry
- *     pass from f_min brings the card up in High Speed.
+ *   - initial bring-up failure: HS200 is dropped and f_max capped to 25 MHz
+ *     so the MMC core's retry pass brings the card up in proven SDR mode.
  */
 static int qua_execute_tuning(struct mmc_host *mmc, u32 opcode)
 {
@@ -1766,25 +2302,34 @@ static int qua_execute_tuning(struct mmc_host *mmc, u32 opcode)
 		start_rx = host->boot_rx_phase;
 	}
 
-	qua_enter_hs200_clock(host);
+	err = qua_enter_hs200_clock(host);
+	if (err) {
+		dev_err(host->dev,
+			"HS200 clock setup failed (%d); aborting tuning\n",
+			err);
+		goto fail_after_search;
+	}
+
 	host->tuning = true;
 	host->hs200_tuned = false;
 	err = qua_tuning_search(mmc, opcode, start_tx, start_rx, is_retune);
 	if (err) {
-		qua_soft_reset(host);
-		mmc_send_abort_tuning(mmc, opcode);
+		if (!qua_soft_reset(host))
+			mmc_send_abort_tuning(mmc, opcode);
 
 		if (!is_retune && mmc->card) {
 			dev_warn(host->dev,
 				 "HS200 re-init tuning failed, retrying after CRT reset\n");
-			qua_crt_reset(host);
-			qua_set_ios(mmc, &mmc->ios);
-			qua_enter_hs200_clock(host);
-			err = qua_tuning_search(mmc, opcode, host->boot_tx_phase,
-						host->boot_rx_phase, true);
-			if (err) {
-				qua_soft_reset(host);
-				mmc_send_abort_tuning(mmc, opcode);
+			if (!qua_crt_reset(host)) {
+				qua_set_ios(mmc, &mmc->ios);
+				err = qua_enter_hs200_clock(host);
+				if (!err)
+					err = qua_tuning_search(mmc, opcode,
+								host->boot_tx_phase,
+								host->boot_rx_phase,
+								true);
+				if (err && !qua_soft_reset(host))
+					mmc_send_abort_tuning(mmc, opcode);
 			}
 		}
 	}
@@ -1792,43 +2337,63 @@ static int qua_execute_tuning(struct mmc_host *mmc, u32 opcode)
 
 	if (!err) {
 		host->hs200_tuned = true;
+		host->fault_flags &= ~QUA_FAULT_TUNING_LOST;
 		return 0;
 	}
 
-	if (is_retune && prev_valid) {
-		qua_soft_reset(host);
-		host->tuning = true;
-		err = qua_verify_phases(mmc, opcode, prev_tx, prev_rx, 3);
-		host->tuning = false;
-		if (!err) {
-			dev_warn(host->dev,
-				 "HS200 retune failed; previous phases TX=%u RX=%u still verify, keeping them\n",
-				 prev_tx, prev_rx);
-			host->hs200_tuned = true;
-			return 0;
+fail_after_search:
+	if (is_retune && prev_valid &&
+	    !(host->fault_flags & (QUA_FAULT_CLK_FAILED | QUA_FAULT_CRT_FAILED))) {
+		if (!qua_soft_reset(host)) {
+			host->tuning = true;
+			err = qua_verify_phases(mmc, opcode, prev_tx, prev_rx, 3);
+			host->tuning = false;
+			if (!err) {
+				dev_warn(host->dev,
+					 "HS200 retune failed; previous phases TX=%u RX=%u still verify, keeping them\n",
+					 prev_tx, prev_rx);
+				host->hs200_tuned = true;
+				host->fault_flags &= ~QUA_FAULT_TUNING_LOST;
+				return 0;
+			}
 		}
+		/*
+		 * Both retune and previous-phase verification failed: isolate
+		 * normal I/O immediately (P0-2), re-arm retune, and drop HS200
+		 * so mmc_hw_reset() recovers cleanly at 25 MHz SDR (P1-2).
+		 */
 		dev_err(host->dev,
-			"HS200 retune failed and previous phases TX=%u RX=%u no longer verify\n",
+			"HS200 retune and previous phases TX=%u RX=%u both failed; isolating normal I/O until recovery\n",
 			prev_tx, prev_rx);
+		host->hs200_tuned = false;
+		host->fault_flags |= QUA_FAULT_TUNING_LOST;
+		mmc->caps2 &= ~MMC_CAP2_HS200;
+		mmc->f_max = min(mmc->f_max, QUA_SDR_SAFE_FREQ);
+		mmc_retune_needed(mmc);
 		qua_soft_reset(host);
-		qua_set_phase(host, prev_tx, prev_rx);
 		return -EIO;
 	}
 
 	/*
-	 * Safe fallback to High Speed: drop HS200 capability and cap f_max to
-	 * 52 MHz so the MMC core's next init pass brings the card up cleanly
-	 * in High Speed mode (first scan: mmc_rescan retries from f_min;
-	 * re-init: the next mmc_hw_reset attempt).
+	 * Safe fallback to proven 25 MHz SDR: drop HS200 capability and cap
+	 * f_max to 25 MHz so the MMC core's next init pass brings the card up
+	 * cleanly in High Speed SDR mode (first scan: mmc_rescan retries from
+	 * f_min; re-init: next mmc_hw_reset attempt).
 	 */
 	dev_warn(host->dev,
-		 "disabling HS200 capability and falling back to High Speed\n");
+		 "disabling HS200 capability and falling back to 25 MHz SDR\n");
 	mmc->caps2 &= ~MMC_CAP2_HS200;
-	mmc->f_max = min(mmc->f_max, 52000000U);
-	qua_set_phase(host, 0, 0);
-	qua_set_pll(host, QUA_PLL_CODE_100M);
-	qua_set_pad_driving(host, qua_drv_s0(host));
-	qua_hw_init(host);
+	mmc->f_max = min(mmc->f_max, QUA_SDR_SAFE_FREQ);
+	host->hs200_tuned = false;
+	if (is_retune)
+		host->fault_flags |= QUA_FAULT_TUNING_LOST;
+	if (host->biu_enabled && host->ciu_enabled) {
+		qua_set_phase(host, 0, 0);
+		if (!qua_set_pll(host, QUA_PLL_CODE_100M)) {
+			qua_set_pad_driving(host, qua_drv_s0(host));
+			qua_hw_init(host);
+		}
+	}
 	return -EIO;
 }
 
@@ -1845,6 +2410,9 @@ static int qua_get_ro(struct mmc_host *mmc)
 static int qua_card_busy(struct mmc_host *mmc)
 {
 	struct qua_rtkemmc *host = mmc_priv(mmc);
+
+	if (!host->biu_enabled)
+		return 0;
 
 	return !!(qua_readl(host, QUA_STATUS) & QUA_STATUS_BUSY);
 }
@@ -1865,9 +2433,17 @@ static int qua_debugfs_status_show(struct seq_file *s, void *unused)
 	struct qua_rtkemmc *host = s->private;
 	struct mmc_host *mmc = host->mmc;
 
-	seq_printf(s, "chip_rev:        %#010x (A01+: %s)\n",
-		   host->chip_rev, host->is_a01_plus ? "yes" : "no");
-	seq_printf(s, "dw_verid:        %#010x\n", qua_readl(host, QUA_VERID));
+	mutex_lock(&host->state_lock);
+
+	seq_printf(s, "chip_rev:        %#010x (valid=%s A01+: %s)\n",
+		   host->chip_rev, host->chip_rev_valid ? "yes" : "no",
+		   host->is_a01_plus ? "yes" : "no");
+	seq_printf(s, "clocks_enabled:  biu=%s ciu=%s rstc=%s\n",
+		   host->biu_enabled ? "on" : "off",
+		   host->ciu_enabled ? "on" : "off",
+		   host->rstc ? "bound" : "none");
+	seq_printf(s, "fault_flags:     %#x (rejects=%lu)\n",
+		   host->fault_flags, host->fault_rejects);
 	seq_printf(s, "caps:            %#010x\n", mmc->caps);
 	seq_printf(s, "caps2:           %#010x (HS200_1_8V: %s)\n",
 		   mmc->caps2,
@@ -1892,33 +2468,54 @@ static int qua_debugfs_status_show(struct seq_file *s, void *unused)
 		   qua_crt_readl(host, QUA_CRT_PLL_EMMC2),
 		   qua_crt_readl(host, QUA_CRT_PLL_EMMC3),
 		   qua_crt_readl(host, QUA_CRT_PLL_EMMC4));
-	seq_printf(s, "EMMC_CKGEN_CTL:  %#010x\n",
-		   qua_readl(host, QUA_CKGEN_CTL));
-	seq_printf(s, "EMMC_CLKENA:     %#010x\n", qua_readl(host, QUA_CLKENA));
-	seq_printf(s, "EMMC_CLKDIV:     %#010x\n", qua_readl(host, QUA_CLKDIV));
-	seq_printf(s, "EMMC_CTYPE:      %#010x\n", qua_readl(host, QUA_CTYPE));
-	seq_printf(s, "EMMC_UHSREG:     %#010x\n", qua_readl(host, QUA_UHSREG));
-	seq_printf(s, "EMMC_PAD_CTL:    %#010x\n", qua_readl(host, QUA_PAD_CTL));
-	seq_printf(s, "EMMC_PDRIVE1..4: %#010x %#010x %#010x %#010x\n",
-		   qua_readl(host, QUA_PDRIVE_NF1),
-		   qua_readl(host, QUA_PDRIVE_NF2),
-		   qua_readl(host, QUA_PDRIVE_NF3),
-		   qua_readl(host, QUA_PDRIVE_NF4));
+
+	if (host->biu_enabled && host->ciu_enabled) {
+		seq_printf(s, "dw_verid/hcon:   %#010x / %#010x\n",
+			   qua_readl(host, QUA_VERID),
+			   qua_readl(host, QUA_HCON));
+		seq_printf(s, "EMMC_CKGEN_CTL:  %#010x\n",
+			   qua_readl(host, QUA_CKGEN_CTL));
+		seq_printf(s, "EMMC_CLKENA:     %#010x\n",
+			   qua_readl(host, QUA_CLKENA));
+		seq_printf(s, "EMMC_CLKDIV:     %#010x\n",
+			   qua_readl(host, QUA_CLKDIV));
+		seq_printf(s, "EMMC_CTYPE:      %#010x\n",
+			   qua_readl(host, QUA_CTYPE));
+		seq_printf(s, "EMMC_UHSREG:     %#010x\n",
+			   qua_readl(host, QUA_UHSREG));
+		seq_printf(s, "EMMC_PAD_CTL:    %#010x\n",
+			   qua_readl(host, QUA_PAD_CTL));
+		seq_printf(s, "EMMC_CARD_THR:   %#010x\n",
+			   qua_readl(host, QUA_CARD_THR_CTL));
+		seq_printf(s, "EMMC_PDRIVE1..4: %#010x %#010x %#010x %#010x\n",
+			   qua_readl(host, QUA_PDRIVE_NF1),
+			   qua_readl(host, QUA_PDRIVE_NF2),
+			   qua_readl(host, QUA_PDRIVE_NF3),
+			   qua_readl(host, QUA_PDRIVE_NF4));
+	} else {
+		seq_puts(s, "emmc_mmio:       <skipped: clocks gated>\n");
+	}
+
 	seq_printf(s, "boot_phases:     TX=%u RX=%u\n",
 		   host->boot_tx_phase, host->boot_rx_phase);
-	seq_printf(s, "active_phases:   TX=%u RX=%u (hs200_tuned=%s)\n",
+	seq_printf(s, "active_phases:   TX=%u RX=%u (hs200_tuned=%s mode=%s)\n",
 		   host->tx_phase, host->rx_phase,
-		   host->hs200_tuned ? "yes" : "no");
+		   host->hs200_tuned ? "yes" : "no",
+		   host->last_tuning_inherited ? "inherited" : "swept");
 	seq_printf(s, "tx_window:       %#010x (ref=%#010x start=%u len=%u)\n",
 		   host->last_tx_win, host->last_tx2_win,
 		   host->last_tx_start, host->last_tx_len);
-	seq_printf(s, "rx_window:       %#010x (start=%u len=%u)\n",
-		   host->last_rx_win, host->last_rx_start, host->last_rx_len);
+	seq_printf(s, "rx_window:       %#010x (at_tx=%u start=%u len=%u)\n",
+		   host->last_rx_win, host->last_rx_win_tx,
+		   host->last_rx_start, host->last_rx_len);
 	seq_printf(s, "errors:          crc=%lu timeout=%lu dma=%lu clk_fail=%lu\n",
 		   host->crc_errs, host->timeout_errs,
 		   host->dma_errs, host->clk_fail_errs);
-	seq_printf(s, "recovery:        retunes=%lu soft_resets=%lu crt_resets=%lu\n",
-		   host->retune_count, host->soft_resets, host->crt_resets);
+	seq_printf(s, "recovery:        retunes=%lu soft_resets=%lu crt_resets=%lu dma_restarts=%lu\n",
+		   host->retune_count, host->soft_resets, host->crt_resets,
+		   host->dma_restarts);
+
+	mutex_unlock(&host->state_lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(qua_debugfs_status);
@@ -1960,21 +2557,22 @@ static void qua_parse_pad_drive(struct device_node *np, const char *prop,
 	}
 }
 
-static u32 qua_read_chip_rev(struct qua_rtkemmc *host)
+static int qua_read_chip_rev(struct qua_rtkemmc *host, u32 *out_rev)
 {
 	void __iomem *rev_reg;
 	unsigned long flags;
-	u32 rev = QUA_CHIP_REV_A01;
+	u32 rev;
 
 	rev_reg = ioremap(QUA_SB2_CHIP_REV_PHYS, 4);
 	if (!rev_reg)
-		return rev;
+		return -ENOMEM;
 
 	rtd129x_rbus_guard_lock(&flags);
 	rev = readl(rev_reg);
 	rtd129x_rbus_guard_unlock(flags);
 	iounmap(rev_reg);
-	return rev;
+	*out_rev = rev;
+	return 0;
 }
 
 static int qua_rtkemmc_probe(struct platform_device *pdev)
@@ -1987,6 +2585,7 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	u32 phase_arr[2];
 	u32 speed_step;
 	u32 pll1;
+	bool dt_declared_hs200;
 	bool hs200_enabled;
 	int ret;
 
@@ -1996,9 +2595,11 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	host = mmc_priv(mmc);
 	host->dev = dev;
 	host->mmc = mmc;
+	mutex_init(&host->state_lock);
 	host->pll_code = ~0U;
 	host->clock = ~0U;
 	host->req_clock = ~0U;
+	host->dma_needs_restart = true;
 
 	host->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(host->regs)) {
@@ -2017,6 +2618,12 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 		goto free_host;
 	}
 
+	host->rstc = devm_reset_control_get_optional_exclusive(dev, NULL);
+	if (IS_ERR(host->rstc)) {
+		ret = PTR_ERR(host->rstc);
+		goto free_host;
+	}
+
 	host->biu_clk = devm_clk_get(dev, "biu");
 	host->ciu_clk = devm_clk_get(dev, "ciu");
 	if (IS_ERR(host->biu_clk)) {
@@ -2030,9 +2637,11 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	ret = clk_prepare_enable(host->biu_clk);
 	if (ret)
 		goto free_host;
+	host->biu_enabled = true;
 	ret = clk_prepare_enable(host->ciu_clk);
 	if (ret)
 		goto disable_biu;
+	host->ciu_enabled = true;
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(30));
 	if (ret)
@@ -2055,8 +2664,15 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	}
 	INIT_WORK(&host->request_work, qua_request_work);
 
-	host->chip_rev = qua_read_chip_rev(host);
-	host->is_a01_plus = host->chip_rev >= QUA_CHIP_REV_A01;
+	if (!qua_read_chip_rev(host, &host->chip_rev)) {
+		host->chip_rev_valid = true;
+		host->is_a01_plus = host->chip_rev >= QUA_CHIP_REV_A01;
+	} else {
+		host->chip_rev_valid = false;
+		host->is_a01_plus = false;
+		dev_err(dev,
+			"failed to read SB2 chip revision; refusing native PLL/HS200 switching\n");
+	}
 
 	/* Parse Qua Station BSP DT properties. */
 	qua_parse_pad_drive(np, "pddrive_nf_s0", &host->drv_s0);
@@ -2077,7 +2693,8 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 
 	mmc->ops = &qua_mmc_ops;
 	mmc->f_min = 300000;
-	mmc->f_max = 25000000;
+	mmc->f_max = QUA_SDR_SAFE_FREQ;
+	mmc->max_busy_timeout = QUA_MAX_BUSY_TIMEOUT_MS;
 	mmc->ocr_avail = MMC_VDD_30_31 | MMC_VDD_31_32 |
 			 MMC_VDD_32_33 | MMC_VDD_33_34 | MMC_VDD_165_195;
 	mmc->caps = MMC_CAP_NONREMOVABLE | MMC_CAP_4_BIT_DATA |
@@ -2095,6 +2712,8 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	ret = mmc_of_parse(mmc);
 	if (ret)
 		goto destroy_wq;
+
+	dt_declared_hs200 = !!(mmc->caps2 & MMC_CAP2_HS200_1_8V_SDR);
 
 	/*
 	 * speed-step (4.1.17 BSP probe): 0 = SDR50 (no DDR, no HS200),
@@ -2125,27 +2744,41 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	else if (qua_hs200 == 0)
 		mmc->caps2 &= ~MMC_CAP2_HS200;
 
+	/* Refuse native PLL/HS200 switching if silicon revision is unknown. */
+	if (!host->chip_rev_valid)
+		mmc->caps2 &= ~MMC_CAP2_HS200;
+
 	hs200_enabled = !!(mmc->caps2 & MMC_CAP2_HS200_1_8V_SDR);
 	host->native_clk = hs200_enabled;
 
 	/*
-	 * HS200 enabled via speed-step/module parameter on a DTB that still
-	 * carries the stable max-frequency (<= 52 MHz): lift it to 200 MHz,
-	 * otherwise HS200 would run at the DT cap.
+	 * Frequency limit policy (P1-2):
+	 * - If the DT itself declared mmc-hs200-1_8v, respect its max-frequency
+	 *   (capped at 200 MHz) instead of overwriting an intentional DT cap.
+	 * - Only lift a <= 52 MHz cap to 200 MHz when HS200 was enabled by
+	 *   qua_hs200=1 or speed-step>=2 on a baseline DTB without mmc-hs200-1_8v.
+	 * - Whenever HS200 is disabled (default DTB or hs200=0 emergency
+	 *   fallback), cap strictly to the proven 25 MHz SDR baseline unless
+	 *   qua_max_freq explicitly overrides it.
 	 */
-	if (hs200_enabled && mmc->f_max <= 52000000)
+	if (hs200_enabled && !dt_declared_hs200 && mmc->f_max <= 52000000U)
 		mmc->f_max = QUA_PLL_NOM_200M;
 
-	if (qua_max_freq)
+	if (qua_max_freq) {
 		mmc->f_max = qua_max_freq;
-
-	if (hs200_enabled) {
+		if (hs200_enabled)
+			mmc->f_max = min(mmc->f_max, QUA_PLL_NOM_200M);
+		else
+			mmc->f_max = min(mmc->f_max, 52000000U);
+	} else if (hs200_enabled) {
 		mmc->f_max = min(mmc->f_max, QUA_PLL_NOM_200M);
 	} else {
+		mmc->f_max = min(mmc->f_max, QUA_SDR_SAFE_FREQ);
+	}
+
+	if (!hs200_enabled) {
 		unsigned long ciu_rate = clk_get_rate(host->ciu_clk);
 
-		/* Pre-HS200 limit: what ciu_clk / 2 can deliver. */
-		mmc->f_max = min(mmc->f_max, 52000000U);
 		if (ciu_rate)
 			mmc->f_max = min_t(unsigned long, mmc->f_max,
 					   ciu_rate / 2);
@@ -2171,10 +2804,14 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 		 * writes 3 = BIAS_EN|PHRT0), 80 MHz PLL for identification.
 		 */
 		host->pll_code = ~0U;
-		qua_set_pll(host, QUA_PLL_CODE_80M);
+		ret = qua_set_pll(host, QUA_PLL_CODE_80M);
+		if (ret)
+			goto destroy_wq;
 		qua_set_phase(host, 0, 0);
 	}
-	qua_hw_init(host);
+	ret = qua_hw_init(host);
+	if (ret)
+		goto destroy_wq;
 
 	platform_set_drvdata(pdev, mmc);
 	ret = mmc_add_host(mmc);
@@ -2184,11 +2821,12 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	qua_debugfs_init(host);
 
 	dev_info(dev,
-		 "RTD1295 native eMMC (DW %04x, rev %#x): 512 KiB DMA bounce, hs200=%s (param=%d speed-step=%d), clk=%s, f_max=%u Hz, boot phases TX=%u RX=%u, phase_tuning=<%d %d>, s0=%s%02x/%02x/%02x/%02x s2=%s%02x/%02x/%02x/%02x\n",
+		 "RTD1295 native eMMC (DW %04x, rev %#x): 512 KiB DMA bounce, hs200=%s (param=%d speed-step=%d), clk=%s, rstc=%s, f_max=%u Hz, boot phases TX=%u RX=%u, phase_tuning=<%d %d>, s0=%s%02x/%02x/%02x/%02x s2=%s%02x/%02x/%02x/%02x\n",
 		 qua_readl(host, QUA_VERID) & 0xffff, host->chip_rev,
 		 hs200_enabled ? "enabled" : "disabled", qua_hs200,
 		 host->speed_step,
 		 host->native_clk ? "native-pll" : "legacy-ciu",
+		 host->rstc ? "reset2" : "none",
 		 mmc->f_max, host->boot_tx_phase, host->boot_rx_phase,
 		 host->dt_tx_tuning, host->dt_rx_tuning,
 		 host->drv_s0.enabled ? "" : "off:",
@@ -2209,9 +2847,11 @@ free_dma:
 		dma_free_coherent(dev, QUA_BOUNCE_SIZE, host->bounce,
 				  host->bounce_dma);
 disable_ciu:
-	clk_disable_unprepare(host->ciu_clk);
+	if (host->ciu_enabled)
+		clk_disable_unprepare(host->ciu_clk);
 disable_biu:
-	clk_disable_unprepare(host->biu_clk);
+	if (host->biu_enabled)
+		clk_disable_unprepare(host->biu_clk);
 free_host:
 	mmc_free_host(mmc);
 	return ret;
@@ -2229,8 +2869,10 @@ static void qua_rtkemmc_remove(struct platform_device *pdev)
 			  host->descs, host->desc_dma);
 	dma_free_coherent(host->dev, QUA_BOUNCE_SIZE, host->bounce,
 			  host->bounce_dma);
-	clk_disable_unprepare(host->ciu_clk);
-	clk_disable_unprepare(host->biu_clk);
+	if (host->ciu_enabled)
+		clk_disable_unprepare(host->ciu_clk);
+	if (host->biu_enabled)
+		clk_disable_unprepare(host->biu_clk);
 	mmc_free_host(mmc);
 }
 

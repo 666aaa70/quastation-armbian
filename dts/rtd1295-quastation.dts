@@ -129,7 +129,11 @@
  compatible = "kddi,quastation-rtkemmc";
  reg = <0x98012000 0xa00>, <0x98000000 0x600>,
        <0x9801a000 0x80>, <0x9801b000 0x150>;
- reg-names = "emmc", "crt", "sb2", "misc";
+ resets = <&reset2 RTD1295_RSTN_EMMC>;
+ /* Drop unused dw_mmc-only properties to keep headroom in the 31-sector DTB slot. */
+ /delete-property/ fifo-depth;
+ /delete-property/ broken-cd;
+ /delete-property/ disable-wp;
  // Declare the controller's 30-bit DMA reach even when both PCIe hosts are off.
  #address-cells = <1>;
  #size-cells = <1>;
