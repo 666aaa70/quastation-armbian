@@ -48,7 +48,7 @@
   compatible="kddi,quastation-emmc"; reg=<0x98012000 0xa00>,<0x9801a000 0x80>;
   interrupts=<GIC_SPI 42 IRQ_TYPE_LEVEL_HIGH>;
   clocks=<&qua_gates 2>,<&qua_gates 3>; clock-names="biu","ciu";
-  bus-width=<1>; non-removable; max-frequency=<25000000>;
+  bus-width=<1>; non-removable; max-frequency=<50000000>;
   fifo-depth=<128>;
   broken-cd; disable-wp;
  };
