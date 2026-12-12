@@ -597,7 +597,7 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 
 	mmc->ops = &qua_mmc_ops;
 	mmc->f_min = 300000;
-	mmc->f_max = min_t(unsigned long, 25000000,
+	mmc->f_max = min_t(unsigned long, 50000000,
 			   clk_get_rate(host->ciu_clk) / 2);
 	mmc->ocr_avail = MMC_VDD_30_31 | MMC_VDD_31_32 |
 			 MMC_VDD_32_33 | MMC_VDD_33_34 | MMC_VDD_165_195;
@@ -611,7 +611,7 @@ static int qua_rtkemmc_probe(struct platform_device *pdev)
 	ret = mmc_of_parse(mmc);
 	if (ret)
 		goto destroy_wq;
-	mmc->f_max = min(mmc->f_max, 25000000U);
+	mmc->f_max = min(mmc->f_max, 50000000U);
 
 	qua_hw_init(host);
 	platform_set_drvdata(pdev, mmc);
