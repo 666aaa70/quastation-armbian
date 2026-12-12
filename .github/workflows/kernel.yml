@@ -16,7 +16,7 @@ jobs:
     container: debian:trixie
     timeout-minutes: 120
     env:
-      KDEB_PKGVERSION: "7.3.4-6"
+      KDEB_PKGVERSION: "7.3.4-7"
       CCACHE_DIR: ${{ github.workspace }}/build/ccache
       CCACHE_MAXSIZE: "0"
       CCACHE_COMPILERCHECK: content
