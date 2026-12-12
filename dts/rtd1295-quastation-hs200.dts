@@ -13,6 +13,17 @@
  */
 #include "rtd1295-quastation.dts"
 
+&{/chosen} {
+	/*
+	 * Defense-in-depth RAM-only bootargs: never fall back to writable
+	 * /dev/mmcblk0p2. Note that qua-rescue-uboot's fdt_chosen(dtb, 1) can
+	 * still overwrite /chosen/bootargs from an imported production env,
+	 * which is why RAM-only trials must boot the standalone experimental
+	 * kernel built with CONFIG_CMDLINE_FORCE=y + built-in initramfs.
+	 */
+	bootargs = "console=ttyS0,115200 earlycon=uart8250,mmio32,0x98007800 loglevel=8 net.ifnames=0 rdinit=/init root=/dev/null ro clk_ignore_unused";
+};
+
 &{/emmc@98012000} {
 	/*
 	 * Standard mainline HS200 1.8 V capability (equivalent to factory

@@ -217,7 +217,13 @@ int of_property_read_u32_array(const struct device_node *np, const char *prop, u
 
 /* MMC definitions */
 #define MMC_GO_IDLE_STATE		0
+#define MMC_SEND_OP_COND		1
+#define MMC_ALL_SEND_CID		2
+#define MMC_SET_RELATIVE_ADDR		3
 #define MMC_SWITCH			6
+#define MMC_SELECT_CARD			7
+#define MMC_SEND_EXT_CSD		8
+#define MMC_SEND_CSD			9
 #define MMC_STOP_TRANSMISSION		12
 #define MMC_SEND_STATUS			13
 #define MMC_READ_SINGLE_BLOCK		17

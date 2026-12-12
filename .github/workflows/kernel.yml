@@ -121,12 +121,15 @@ jobs:
           test -n "$headers_deb"
           dpkg-deb -c "$image_deb" \
             | grep -F '/boot/QuaStation-maintenance-initramfs.uImage'
+          python3 image/verify-hs200-trial-bundle.py build/output/usb-rescue-hs200
+          tar -C build/output -czf build/QuaStation-hs200-ramonly-trial.tar.gz usb-rescue-hs200
           mkdir -p build/release
           cp "$image_deb" "$headers_deb" \
             build/QuaStation-maintenance-initramfs.cpio.xz \
             build/QuaStation-maintenance-initramfs.uImage \
-            build/QuaStation-maintenance-stage2.tar.gz build/release/
-          test "$(find build/release -maxdepth 1 -type f | wc -l)" -eq 5
+            build/QuaStation-maintenance-stage2.tar.gz \
+            build/QuaStation-hs200-ramonly-trial.tar.gz build/release/
+          test "$(find build/release -maxdepth 1 -type f | wc -l)" -eq 6
 
       - uses: actions/upload-artifact@v4
         with:

@@ -140,53 +140,34 @@ printf '%s\n' "$release" > "$out/kernelrelease"
 python3 "$root/scripts/make-legacy-uboot-image.py" "$out/Image" "$out/Image-legacy-uboot.gz"
 python3 "$root/image/make-rescue-profile.py" "$out/Image-legacy-uboot.gz" \
   "$out/rtd1295-quastation.dtb" "$out/rescue-profile.json"
-mkdir -p "$out/usb-rescue-hs200"
-cp "$out/Image-legacy-uboot.gz" "$out/usb-rescue-hs200/Image-legacy-uboot.gz"
-cp "$out/rtd1295-quastation-hs200.dtb" "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb"
-cp "$out/kernelrelease" "$out/usb-rescue-hs200/kernelrelease"
+hs200_cpio="$(dirname "$out")/QuaStation-maintenance-initramfs.cpio.xz"
 hs200_initrd="$(dirname "$out")/QuaStation-maintenance-initramfs.uImage"
-if [ -s "$hs200_initrd" ]; then
-  cp "$hs200_initrd" "$out/usb-rescue-hs200/QuaStation-maintenance-initramfs.uImage"
-  python3 "$root/image/make-rescue-profile.py" --ram-only-trial \
-    --initrd "$out/usb-rescue-hs200/QuaStation-maintenance-initramfs.uImage" \
-    "$out/usb-rescue-hs200/Image-legacy-uboot.gz" \
-    "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb" \
-    "$out/usb-rescue-hs200/rescue-profile.json"
+if [ -s "$hs200_cpio" ] && [ -s "$hs200_initrd" ]; then
+  rm -rf "$out/usb-rescue-hs200-staging"
+  "$root/scripts/build-hs200-ramonly-trial.sh" "$tree" "$out" "$hs200_cpio" "$hs200_initrd"
 else
-  rm -f "$out/usb-rescue-hs200/QuaStation-maintenance-initramfs.uImage"
-  python3 "$root/image/make-rescue-profile.py" --ram-only-trial \
-    "$out/usb-rescue-hs200/Image-legacy-uboot.gz" \
-    "$out/usb-rescue-hs200/rtd1295-quastation-hs200.dtb" \
-    "$out/usb-rescue-hs200/rescue-profile.json"
+  # Never emit a bootable usb-rescue-hs200/rescue-profile.json without a
+  # verified maintenance initramfs and standalone CONFIG_CMDLINE_FORCE kernel.
+  rm -rf "$out/usb-rescue-hs200"
+  mkdir -p "$out/usb-rescue-hs200-staging"
+  cp "$out/rtd1295-quastation-hs200.dtb" "$out/usb-rescue-hs200-staging/rtd1295-quastation-hs200.dtb"
+  cp "$out/kernelrelease" "$out/usb-rescue-hs200-staging/kernelrelease"
+  cat > "$out/usb-rescue-hs200-staging/INCOMPLETE-STAGING.txt" <<EOF
+INTERMEDIATE STAGING ONLY - NOT A BOOTABLE RAM-ONLY TRIAL BUNDLE
+================================================================
+Kernel release: $release
+
+A verified maintenance initramfs has not been built yet. Do NOT boot the
+production kernel (Image-legacy-uboot.gz) with HS200 DTB for RAM-only trials
+because qua-rescue-uboot's fdt_chosen(dtb, 1) can overwrite /chosen/bootargs
+with production environment variables.
+
+Build the complete standalone RAM-only HS200 trial bundle (CONFIG_CMDLINE_FORCE=y
++ built-in verified maintenance initramfs + CONFIG_INITRAMFS_FORCE=y) via:
+  1. scripts/build-maintenance-initramfs.sh
+  2. scripts/build-hs200-ramonly-trial.sh "$tree" "$out" "$hs200_cpio" "$hs200_initrd"
+EOF
 fi
-python3 - "$out/usb-rescue-hs200" <<'PY'
-import hashlib, json, sys
-from pathlib import Path
-d = Path(sys.argv[1])
-p = json.loads((d / 'rescue-profile.json').read_text())
-lines = [
-    'KDDI Qua Station HS200 RAM-Only Trial Bundle',
-    '==========================================',
-    f'Kernel release: {p["kernelrelease"]}',
-    f'Profile nonce:  {p["nonce"]}',
-    f'RAM-only trial: {p["ram_only_trial"]} (writable eMMC rootfs prohibited)',
-    f'Initrd bundled: {p["initrd_bundled"]} (required before booting)',
-    '',
-    'Safe bootargs (NO root=/dev/mmcblk0p2, NO rw):',
-    '  ' + p['normal']['bootargs'],
-    '',
-    'Artifacts (raw bytes / hex size for U-Boot usbrecv / sha256):',
-]
-for name in ('Image-legacy-uboot.gz', 'rtd1295-quastation-hs200.dtb',
-             'QuaStation-maintenance-initramfs.uImage'):
-    f = d / name
-    if f.is_file():
-        data = f.read_bytes()
-        lines.append(f'  {name}: {len(data)} bytes (0x{len(data):x}) sha256={hashlib.sha256(data).hexdigest()}')
-    else:
-        lines.append(f'  {name}: <NOT BUNDLED - build via scripts/build-maintenance-initramfs.sh or supply separately>')
-(d / 'TRIAL-BOOT-INFO.txt').write_text('\n'.join(lines) + '\n')
-PY
 for module in gpu gpu/i2c gpu/dma-limit video/ve1 video/ion; do
   mkdir -p "$out/qua-modules/$module"
   make -C "$tree" ARCH=arm64 CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}" \
